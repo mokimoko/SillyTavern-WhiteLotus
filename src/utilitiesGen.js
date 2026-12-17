@@ -15,7 +15,7 @@ import {
     generateRaw,
 } from '../../../../../script.js';
 import { getContext } from '../../../../extensions.js';
-import { ConnectionManagerRequestService } from '../../../../extensions/shared.js';
+import { UtilityConnections } from './utilityConnections.js';
 import { getSetting, getSettings } from './settings.js';
 import { findPrompt } from './presetBridge.js';
 import { isTextCompletion } from './textPreset.js';
@@ -988,9 +988,9 @@ export async function executeUtilitiesGen({ persistResult = true } = {}) {
         const prompt = buildUtilityPrompt(previous);
         let result;
         if (profileId) {
-            const profile = ConnectionManagerRequestService.getProfile?.(profileId);
+            const profile = UtilityConnections.getProfile(profileId);
             if (profile?.name) source = 'Tracker profile “' + profile.name + '”';
-            const response = await ConnectionManagerRequestService.sendRequest(
+            const response = await UtilityConnections.sendRequest(
                 profileId,
                 [{ role: 'user', content: prompt }, { role: 'assistant', content: '[' }],
                 settings.utilityMaxTokens || 2000,

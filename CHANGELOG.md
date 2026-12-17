@@ -4,6 +4,10 @@ Earlier releases were not recorded here.
 
 ## Unreleased
 
+## 0.7.6 — 2026-12-17
+
+- Choose a TauriTavern Model Only entry under Sidecar Generation for separate tracker updates and Plum Blossom scene analysis.
+
 ## 0.7.5 — 2026-12-17
 
 - Updated the bundled White Lotus preset to 4.3.2. The Status Board and Relationship Tracker prompts now exclude the player by name while keeping other characters' attitudes toward the player.

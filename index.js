@@ -7,7 +7,7 @@
 
 import { eventSource, event_types, saveSettingsDebounced, main_api } from '../../../../script.js';
 import { oai_settings } from '../../../openai.js';
-import { ConnectionManagerRequestService } from '../../../extensions/shared.js';
+import { bindUtilityConnectionDropdown } from './src/utilityConnections.js';
 
 import { ensureSettings, getSettings, getSetting, setSetting } from './src/settings.js';
 import {
@@ -855,7 +855,7 @@ function buildPanelHTML() {
                                 <option value="">Current model</option>
                             </select>
                         </div>
-                        <div class="wl-setting-hint" id="wl-profile-hint">Use a saved Connection Profile for separate tracker or scene-analysis generation.</div>
+                        <div class="wl-setting-hint" id="wl-profile-hint">Choose a saved model or Connection Profile for separate tracker or scene analysis.</div>
                         ${buildSelectRow('utilityScanDepth', 'Scan Depth', {
                             '1': '1 pair',
                             '2': '2 pairs',
@@ -895,7 +895,7 @@ function buildPanelHTML() {
                 </div>
 
                 <!-- About -->
-                <div class="wl-about-text">White Lotus Extension v0.7.5 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
+                <div class="wl-about-text">White Lotus Extension v0.7.6 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
 
             </div><!-- end wl-view-settings -->
 
@@ -1669,33 +1669,18 @@ function getActiveSettings() {
 // ============================================================
 
 function initConnectionProfileDropdown() {
-    const settings = getSettings();
-
+    const dropdown = document.getElementById('wl-utility-profile');
+    if (!dropdown) return;
     try {
-        ConnectionManagerRequestService.handleDropdown(
-            '#wl-utility-profile',
-            settings.utilityConnectionProfile || '',
-            (profile) => {
-                setSetting('utilityConnectionProfile', profile?.id || '');
-                log('Utility connection profile changed:', profile?.name || 'Current model');
-            },
-            () => {},
-            () => {},
-            (profile) => {
-                if (getSetting('utilityConnectionProfile') === profile.id) {
-                    setSetting('utilityConnectionProfile', '');
-                    log('Utility connection profile deleted — reverted to current model');
-                }
-            },
+        bindUtilityConnectionDropdown(
+            dropdown,
+            () => getSetting('utilityConnectionProfile') || '',
+            id => setSetting('utilityConnectionProfile', id),
         );
-        log('Connection profile dropdown initialized');
     } catch (err) {
         log('Connection Manager not available — profile dropdown disabled:', err.message);
-        const dropdown = document.getElementById('wl-utility-profile');
-        if (dropdown) {
-            dropdown.disabled = true;
-            dropdown.title = 'Enable Connection Manager extension to use this feature';
-        }
+        dropdown.disabled = true;
+        dropdown.title = 'Enable Connection Manager extension to use this feature';
         const hint = document.getElementById('wl-profile-hint');
         if (hint) {
             hint.textContent = 'Connection Manager extension is not active. Enable it in Extensions to select a model.';

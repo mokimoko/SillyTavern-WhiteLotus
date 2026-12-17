@@ -9,7 +9,7 @@ import {
 } from '../../../../../script.js';
 import { getLocalVariable } from '../../../../variables.js';
 import { getContext } from '../../../../extensions.js';
-import { ConnectionManagerRequestService } from '../../../../extensions/shared.js';
+import { UtilityConnections } from './utilityConnections.js';
 import { getSettings } from './settings.js';
 import { getActivePromptOrder } from './presetBridge.js';
 import { acquireGenerationLock } from './generationLock.js';
@@ -187,7 +187,7 @@ async function requestAnalysis(prompt) {
     let result = null;
 
     if (settings.utilityConnectionProfile) {
-        const response = await ConnectionManagerRequestService.sendRequest(
+        const response = await UtilityConnections.sendRequest(
             settings.utilityConnectionProfile,
             prompt,
             settings.utilityMaxTokens || 2000,

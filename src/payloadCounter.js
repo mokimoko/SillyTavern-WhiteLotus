@@ -4,7 +4,7 @@ import { power_user } from '../../../../power-user.js';
 import { countTokensOpenAIAsync, getTokenCountAsync } from '../../../../tokenizers.js';
 import { getTextGenModel, textgenerationwebui_settings as textSettings } from '../../../../textgen-settings.js';
 import { getTextPreset, isTextCompletion } from './textPreset.js';
-import { ConnectionManagerRequestService } from '../../../../extensions/shared.js';
+import { UtilityConnections } from './utilityConnections.js';
 
 import { createLogger } from './debug.js';
 import { buildCategoryMap } from './moduleRegistry.js';
@@ -348,8 +348,8 @@ function getAnalysisTokenSettings(profileId) {
     if (!profileId) return { settings: oai_settings, profileKey: 'current' };
 
     try {
-        const profile = ConnectionManagerRequestService.getProfile(profileId);
-        const api = ConnectionManagerRequestService.validateProfile(profile);
+        const profile = UtilityConnections.getProfile(profileId);
+        const api = UtilityConnections.validateProfile(profile);
         if (api.selected !== 'openai' || !api.source) {
             return { settings: oai_settings, profileKey: `${profileId}|${profile.api}|${profile.model || ''}` };
         }
@@ -498,6 +498,8 @@ export function initPayloadCounter(activeModeGetter, updateCallback) {
         event_types.CONNECTION_PROFILE_LOADED,
         event_types.CONNECTION_PROFILE_UPDATED,
         event_types.CONNECTION_PROFILE_DELETED,
+        event_types.MODEL_TARGET_UPDATED,
+        event_types.MODEL_TARGET_DELETED,
     ]) {
         if (eventType) eventSource.on(eventType, onUpdated);
     }
