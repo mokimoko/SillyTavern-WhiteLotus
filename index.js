@@ -553,21 +553,53 @@ function createPanel() {
     wirePanelEvents(panel);
 }
 
+// Full Bleed and custom themes can size the bar and its controls independently.
+// The panel slides in from the right, so its current left edge is unreliable.
+let panelLayoutObserver;
+function positionPanel() {
+    const panel = document.getElementById('wl-panel');
+    if (!isPanelOpen || !panel) return;
+    const left = document.documentElement.clientWidth - panel.getBoundingClientRect().width;
+    let bottom = 0;
+    for (const id of ['top-bar', 'top-settings-holder']) {
+        const bar = document.getElementById(id);
+        if (!bar) continue;
+        const rect = bar.getBoundingClientRect();
+        if (rect.width && rect.height && rect.right > left + 1 && rect.left < document.documentElement.clientWidth
+            && rect.bottom > bottom && getComputedStyle(bar).visibility === 'visible') {
+            bottom = rect.bottom;
+        }
+    }
+    const inset = Math.ceil(bottom) + 'px';
+    if (panel.style.getPropertyValue('--wl-bar-bottom') !== inset) {
+        panel.style.setProperty('--wl-bar-bottom', inset);
+    }
+}
+
 function togglePanel() {
-    isPanelOpen = !isPanelOpen;
+    if (isPanelOpen) return closePanel();
+    isPanelOpen = true;
     const panel = document.getElementById('wl-panel');
     const btn = document.getElementById('wl-trigger-btn');
     if (panel) {
-        panel.classList.toggle('wl-panel-open', isPanelOpen);
-        if (isPanelOpen) {
-            if (lastTextMode !== isTextCompletion()) refreshPresetDetection();
-            else refreshPanelUI();
+        positionPanel();
+        panel.classList.add('wl-panel-open');
+        window.addEventListener('resize', positionPanel);
+        if (typeof ResizeObserver !== 'undefined') {
+            panelLayoutObserver ??= new ResizeObserver(positionPanel);
+            for (const element of [panel, document.getElementById('top-bar'), document.getElementById('top-settings-holder')]) {
+                if (element) panelLayoutObserver.observe(element);
+            }
         }
+        if (lastTextMode !== isTextCompletion()) refreshPresetDetection();
+        else refreshPanelUI();
     }
     if (btn) btn.classList.toggle('wl-btn-hidden', isPanelOpen);
 }
 
 function closePanel() {
+    panelLayoutObserver?.disconnect();
+    window.removeEventListener('resize', positionPanel);
     isPanelOpen = false;
     isPanelPinned = false;
     const panel = document.getElementById('wl-panel');
@@ -863,7 +895,7 @@ function buildPanelHTML() {
                 </div>
 
                 <!-- About -->
-                <div class="wl-about-text">White Lotus Extension v0.7.3 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
+                <div class="wl-about-text">White Lotus Extension v0.7.4 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
 
             </div><!-- end wl-view-settings -->
 

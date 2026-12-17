@@ -122,7 +122,8 @@
 /* ── Side Panel ────────────────────────────────────────── */
 #wl-panel {
     position: fixed;
-    top: calc(var(--topBarBlockSize, 40px) + max(0px, var(--tt-inset-top, 0px)));
+    --wl-panel-top: max(0px, var(--tt-inset-top, 0px), var(--wl-bar-bottom, 0px));
+    top: var(--wl-panel-top);
     right: 0;
     bottom: 0;
     width: var(--wl-panel-width);
@@ -176,7 +177,7 @@
 #wl-mode-menu {
     position: absolute;
     inset: calc(100% - 4px) 12px auto;
-    max-height: min(75dvh, calc(100dvh - var(--topBarBlockSize, 40px) - var(--tt-inset-top, 0px) - 100px));
+    max-height: min(75dvh, calc(100dvh - var(--wl-panel-top) - 100px));
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;

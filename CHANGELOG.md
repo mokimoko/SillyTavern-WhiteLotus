@@ -4,6 +4,10 @@ Earlier releases were not recorded here.
 
 ## Unreleased
 
+## 0.7.4 — 2026-12-17
+
+- Fixed the gap above the White Lotus sidebar when the top bar fits beside it. The panel moves down only when the toolbar or its controls overlap it, including in Full Bleed. It also respects the device safe area.
+
 ## 0.7.3 — 2026-12-17
 
 ### Presets and controls
