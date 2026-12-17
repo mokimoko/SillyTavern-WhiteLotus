@@ -7,6 +7,8 @@
 
 import { oai_settings } from '../../../../openai.js';
 import { saveSettingsDebounced } from '../../../../../script.js';
+import { textgenerationwebui_settings } from '../../../../textgen-settings.js';
+import { isTextCompletion } from './textPreset.js';
 
 // ============================================================
 // SAMPLER_PRESETS — preset definitions grouped by model family
@@ -413,8 +415,14 @@ const SAMPLER_SELECTORS = {
 // Apply logic
 // ============================================================
 
+const TEXT_SAMPLER_KEYS = {
+    temp_openai: 'temp', freq_pen_openai: 'freq_pen', pres_pen_openai: 'presence_pen',
+    top_p_openai: 'top_p', top_k_openai: 'top_k', min_p_openai: 'min_p',
+    top_a_openai: 'top_a', repetition_penalty_openai: 'rep_pen',
+};
+
 /**
- * Apply a sampler preset — updates oai_settings + DOM sliders.
+ * Apply a sampler preset to the active backend and its sliders.
  * @param {string} presetKey — key in SAMPLER_PRESETS
  * @returns {boolean} true if applied successfully
  */
@@ -425,6 +433,14 @@ export function applySamplerPreset(presetKey) {
     for (const [settingKey, value] of Object.entries(preset.settings)) {
         const selector = SAMPLER_SELECTORS[settingKey];
         if (!selector) continue;
+
+        if (isTextCompletion()) {
+            const key = TEXT_SAMPLER_KEYS[settingKey];
+            if (!key || !(key in textgenerationwebui_settings)) continue;
+            textgenerationwebui_settings[key] = value;
+            $('#' + key + '_textgenerationwebui').val(value).trigger('input', { source: 'whiteLotus' });
+            continue;
+        }
 
         // Update oai_settings
         oai_settings[settingKey] = value;

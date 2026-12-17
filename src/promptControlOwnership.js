@@ -1,5 +1,6 @@
 // Keeps prompt toggles owned by the companion panel read-only in ST's Prompt Manager.
 
+import { CHRYS_IDS } from './chrysanthemum.js';
 import { EXCLUSIVE_GROUPS, INFRA, TOGGLES, TRACKERS } from './moduleRegistry.js';
 import { PLUM_BLOSSOM_CHOOSE_PROMPT_IDS } from './plumBlossomControls.js';
 import { PRESET_MODES } from './presetModeSwitcher.js';
@@ -25,6 +26,7 @@ let discoveryObserver = null;
 
 function ownedIds() {
     const mode = getActiveMode();
+    if (mode === PRESET_MODES.CHRYSANTHEMUM) return CHRYS_IDS;
     if (mode === PRESET_MODES.WHITE_LOTUS) return WHITE_LOTUS_IDS;
     if (mode === PRESET_MODES.PLUM_BLOSSOM) return PLUM_BLOSSOM_IDS;
     return null;

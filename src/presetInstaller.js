@@ -26,7 +26,7 @@ const { log, logWarn, logError } = createLogger('Installer');
 // Constants — bump BUNDLED_VERSION alongside the bundled preset each release
 // ============================================================
 
-export const BUNDLED_VERSION = '4.3.0';
+export const BUNDLED_VERSION = '4.3.1';
 
 /** Stable name the preset is saved under. Kept constant so updates overwrite in place. */
 export const INSTALLED_PRESET_NAME = PRESET_NAMES.WHITE_LOTUS;
@@ -99,19 +99,15 @@ function getPresetIndex(name) {
     return Number.isInteger(value) ? value : null;
 }
 
-function getPresetNameForIndex(index) {
-    return Object.entries(openai_setting_names)
-        .find(([, value]) => Number(value) === index)?.[0] || null;
-}
-
 /** Find a stored WL preset by identity, stable name, or legacy signature. */
 function findInstalledPreset() {
     ensurePresetState();
 
+    const names = new Map(Object.entries(openai_setting_names).map(([name, i]) => [Number(i), name]));
     const candidates = openai_settings.map((preset, index) => {
         const metadata = getPresetMetadata(preset);
         const integrity = classifyPromptOrder(getPresetPromptOrder(preset)).state === 'current';
-        return { preset, index, name: getPresetNameForIndex(index), metadata, integrity };
+        return { preset, index, name: names.get(index) || null, metadata, integrity };
     });
 
     const activeName = oai_settings.preset_settings_openai;
@@ -197,7 +193,7 @@ function updatePresetSelectOption(name, value, selectAfterInstall) {
     if (!select) return;
 
     const stringValue = String(value);
-    let option = select.querySelector(`option[value="${CSS.escape(stringValue)}"]`);
+    let option = Array.from(select.options).find(item => item.value === stringValue);
     if (!option) {
         option = document.createElement('option');
         option.value = stringValue;
@@ -219,7 +215,7 @@ function updatePresetSelectOption(name, value, selectAfterInstall) {
 }
 
 /** Persist the preset to disk via ST's own save endpoint, then wire it in. */
-async function savePreset(name, presetBody, selectAfterInstall) {
+export async function savePreset(name, presetBody, selectAfterInstall) {
     if (event_types.OAI_PRESET_IMPORT_READY) {
         await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
     }
@@ -262,14 +258,13 @@ function setInstallerRecord(record) {
  *         | 'newer_than_bundled' | 'up_to_date'
  */
 export function getInstallState() {
-    const present = isPresetPresent();
+    const { metadata, integrity, name } = inspectInstalledPreset();
     const record = getInstallerRecord();
 
-    if (!present) {
+    if (!name && !metadata && !integrity) {
         return { status: 'not_installed', installedVersion: null, bundledVersion: BUNDLED_VERSION };
     }
 
-    const { metadata, integrity, name } = inspectInstalledPreset();
     const hasCanonicalName = presetNamesEqual(name, INSTALLED_PRESET_NAME);
     const legacyNameVersion = getSemanticVersionFromName(name);
     const installedVersion = metadata?.version

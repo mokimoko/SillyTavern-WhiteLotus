@@ -1,27 +1,24 @@
 // Finds and selects the installed preset belonging to each companion mode.
 
-import { saveSettingsDebounced } from '../../../../../script.js';
+import { detectChrysanthemum } from './chrysanthemum.js';
 import { oai_settings, openai_setting_names, openai_settings } from '../../../../openai.js';
 import { classifyPromptOrder } from './moduleRegistry.js';
-import { PRESET_IDS, PRESET_NAMES, getPresetMetadata, presetNamesEqual } from './presetMetadata.js';
+import {
+    PRESET_IDS, PRESET_NAMES, compareSemanticVersions, getPresetMetadata,
+    getSemanticVersionFromName, presetNamesEqual,
+} from './presetMetadata.js';
 
-export const PRESET_MODES = Object.freeze({
-    WHITE_LOTUS: 'white-lotus',
-    PLUM_BLOSSOM: 'plum-blossom',
-});
+export const PRESET_MODES = PRESET_IDS;
 
 const PB_REQUIRED_IDS = ['pb_defaults', 'pb_t_analysis', 'pb_e3_commit', 'pb_turnstart'];
 
-function getPromptOrder(preset) {
+export function getPromptOrder(preset) {
     if (!Array.isArray(preset?.prompt_order)) return [];
+    const globalOrder = preset.prompt_order.find(group => Number(group.character_id) === 100001)?.order;
+    if (globalOrder?.length) return globalOrder;
     return preset.prompt_order.reduce((best, item) =>
         (item?.order?.length ?? 0) > (best?.order?.length ?? 0) ? item : best,
     { order: [] }).order || [];
-}
-
-function getNameForIndex(index) {
-    return Object.entries(openai_setting_names || {})
-        .find(([, value]) => Number(value) === index)?.[0] || null;
 }
 
 function matchesMode(preset, mode, name) {
@@ -39,44 +36,68 @@ function matchesMode(preset, mode, name) {
         || /\bplum\s+blossom\b/i.test(String(name || ''));
 }
 
-/** Return the best stored preset candidate for a mode, including renamed imports. */
-export function findPresetMode(mode) {
-    const activeName = oai_settings.preset_settings_openai;
-    const canonicalName = mode === PRESET_MODES.PLUM_BLOSSOM
-        ? PRESET_NAMES.PLUM_BLOSSOM
-        : PRESET_NAMES.WHITE_LOTUS;
-    const candidates = (openai_settings || []).map((preset, index) => ({
-        preset,
-        index,
-        name: getNameForIndex(index),
-        metadata: getPresetMetadata(preset),
-    })).filter(item => matchesMode(item.preset, mode, item.name));
-
-    return candidates.find(item => item.name === activeName)
-        || candidates.find(item => presetNamesEqual(item.name, canonicalName))
-        || candidates.find(item => item.metadata?.id === mode)
-        || candidates[0]
-        || null;
+// Called only after prompt ID detection. Keep the original host name for switching.
+export function chrysMenuLabel(name, version) {
+    const saved = String(name || 'Chrysanthemum').trim();
+    const base = version ? saved.replace(version, '').trim().replace(/\s+v$/i, '') : saved;
+    if (/^[^\p{L}\p{N}]*chrysanthemum[^\p{L}\p{N}]*$/iu.test(base.normalize('NFKC'))) {
+        return { group: '', label: 'Chrysanthemum' };
+    }
+    const verse = base.match(/^verse\s+preset(?:\s*[:–—-]\s*|\s+)(.+)$/i);
+    return verse ? { group: 'Verse', label: verse[1] } : { group: 'Other', label: base || saved };
 }
 
-export function getPresetModeAvailability() {
-    return {
-        [PRESET_MODES.WHITE_LOTUS]: findPresetMode(PRESET_MODES.WHITE_LOTUS),
-        [PRESET_MODES.PLUM_BLOSSOM]: findPresetMode(PRESET_MODES.PLUM_BLOSSOM),
-    };
+// Discover the choices only when the title is clicked. Resolve all names in
+// one pass and keep each Chrysanthemum import independently selectable.
+export function getPresetChoices() {
+    const stored = [];
+    const chrys = [];
+    for (const [name, value] of Object.entries(openai_setting_names || {})) {
+        const index = Number(value);
+        const preset = openai_settings?.[index];
+        if (!preset) continue;
+        const target = { name, index, preset, metadata: getPresetMetadata(preset) };
+        const detected = detectChrysanthemum(preset, getPromptOrder(preset), name);
+        if (detected) {
+            chrys.push({
+                ...target, mode: PRESET_MODES.CHRYSANTHEMUM, version: detected.version,
+                ...chrysMenuLabel(name, detected.version),
+            });
+        } else stored.push(target);
+    }
+    const choices = [
+        [PRESET_MODES.WHITE_LOTUS, 'White Lotus', PRESET_NAMES.WHITE_LOTUS],
+        [PRESET_MODES.PLUM_BLOSSOM, 'Plum Blossom', PRESET_NAMES.PLUM_BLOSSOM],
+    ].map(([mode, label, canonical]) => {
+        const options = stored.filter(item => matchesMode(item.preset, mode, item.name));
+        const target = options.find(item => item.name === oai_settings.preset_settings_openai)
+            || options.find(item => presetNamesEqual(item.name, canonical))
+            || options.find(item => item.metadata?.id === mode)
+            || options[0];
+        const version = target?.metadata?.version || getSemanticVersionFromName(target?.name);
+        return { mode, label, version, ...target };
+    });
+    if (!chrys.length) choices.push({ mode: PRESET_MODES.CHRYSANTHEMUM, label: 'Chrysanthemum' });
+    const groups = ['', 'Verse', 'Other'];
+    chrys.sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group)
+        || a.label.localeCompare(b.label)
+        || compareSemanticVersions(b.version || '0.0.0', a.version || '0.0.0'));
+    const seen = new Set();
+    for (const item of chrys) {
+        const key = JSON.stringify([item.group, item.label, item.version]);
+        if (seen.has(key)) item.label = item.name;
+        seen.add(key);
+        choices.push(item);
+    }
+    return choices;
 }
 
 /** Select a stored preset through ST's native dropdown lifecycle. */
-export function selectPresetMode(mode) {
-    const target = findPresetMode(mode);
-    if (!target) return false;
-
+export function selectPresetMode(target) {
     const select = document.querySelector('#settings_preset_openai');
-    if (!select) return false;
-
+    if (!select || !target?.name || Number(openai_setting_names[target.name]) !== target.index) return false;
+    if (![...select.options].some(option => option.value === String(target.index))) return false;
     select.value = String(target.index);
-    oai_settings.preset_settings_openai = target.name;
-    saveSettingsDebounced();
 
     const jquery = globalThis.jQuery || globalThis.$;
     if (typeof jquery === 'function') {

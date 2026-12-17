@@ -11,13 +11,14 @@
 // Overlay HTML builders live in trackerRenderers.js.
 
 import {
-    eventSource, event_types, chat, chat_metadata, saveChatConditional,
-    generateRaw, getCharacterCardFields,
+    eventSource, event_types, chat_metadata, saveChatConditional,
+    generateRaw,
 } from '../../../../../script.js';
 import { getContext } from '../../../../extensions.js';
 import { ConnectionManagerRequestService } from '../../../../extensions/shared.js';
 import { getSetting, getSettings } from './settings.js';
 import { findPrompt } from './presetBridge.js';
+import { isTextCompletion } from './textPreset.js';
 import { TRACKERS, TRACKER_KEYS, ALL_BRACKET_TAGS, INFRA } from './moduleRegistry.js';
 import { buildCombinedOverlay, OVERLAY_CLASS } from './trackerRenderers.js';
 import { createLogger } from './debug.js';
@@ -123,16 +124,11 @@ let latestTrackerState = Object.fromEntries(TRACKER_KEYS.map(k => [k, null]));
 /** Tracks how many messages since last utility gen (for every_n mode) */
 let messagesSinceLastGen = 0;
 
-/** Prevents re-entrant generation */
-let isGenerating = false;
-
-/** Set to true to abort a running generation (results are discarded) */
-let isCancelled = false;
-
-/** Cached world info entries from the last main generation.
- *  Populated by WORLD_INFO_ACTIVATED event during normal gen,
- *  then included in the utility gen prompt for tracker context. */
-let cachedWorldInfo = [];
+// The run owns its target, cancellation signal and UI lock until it finishes.
+let activeRun = null;
+let runtimeActive = () => true;
+let storyType = 'normal';
+let inlineKeys = new Set();
 
 /** Debounce handles for ephemeral overlay rendering during chat hydration. */
 let fullOverlayRenderTimer = null;
@@ -155,12 +151,9 @@ export function getLatestTrackerState() {
  */
 export function resetTrackerState() {
     cancelScheduledOverlayRenders();
-    latestTrackerState = Object.fromEntries(getEffectiveKeys().map(k => [k, null]));
-    cachedWorldInfo = [];
+    cancelUtilitiesGen();
     messagesSinceLastGen = 0;
-    isGenerating = false;
-    isCancelled = false;
-
+    storyType = 'normal';
     // Load latest state from chat_metadata if available
     loadTrackerStateFromMetadata();
 
@@ -168,11 +161,10 @@ export function resetTrackerState() {
 }
 
 /**
- * Check if any tracker module is active AND separate gen is enabled.
+ * Manual runs only need an enabled tracker. MESSAGE_RECEIVED gates automatic runs.
  */
 export function hasActiveTrackers() {
     const s = getSettings();
-    if (!s.useSeparateGen) return false;
     const builtInActive = TRACKER_KEYS.some(key => s[key]);
     const customActive = getActiveCustomTrackers().length > 0;
     return builtInActive || customActive;
@@ -222,7 +214,7 @@ function getAccumulatedTrackerState(beforeMessageIndex = Infinity) {
 
     for (const entry of candidates) {
         const activeSwipeId = chatLog?.[entry.messageIndex]?.swipe_id ?? 0;
-        if ((entry.swipeId ?? 0) !== activeSwipeId || !entry.data) continue;
+        if (!chatLog?.[entry.messageIndex] || (entry.swipeId ?? 0) !== activeSwipeId || !entry.data) continue;
 
         for (const key of [...unresolved]) {
             if (!Object.prototype.hasOwnProperty.call(entry.data, key)) continue;
@@ -235,66 +227,66 @@ function getAccumulatedTrackerState(beforeMessageIndex = Infinity) {
     return state;
 }
 
-/**
- * Load latestTrackerState from chat_metadata on chat change.
- * Finds the most recent history entry whose swipeId matches the message's
- * currently active swipe, so we don't load stale data from an inactive swipe.
- */
-function loadTrackerStateFromMetadata() {
-    const meta = getMetadata();
-    if (!meta || meta.trackerHistory.length === 0) return;
-
-    const accumulated = getAccumulatedTrackerState();
-    for (const key of getEffectiveKeys()) {
-        latestTrackerState[key] = accumulated[key] || null;
-    }
-    log('Loaded accumulated tracker state from metadata');
-}
-
-/**
- * Store parsed tracker results in chat_metadata.
- * Replaces any existing entry for the same messageIndex + swipeId.
- *
- * @param {object} parsed - Parsed tracker data keyed by setting key
- */
-async function storeTrackerResult(parsed, { persist = true } = {}) {
-    const meta = getMetadata();
-    if (!meta) {
-        logError('storeTrackerResult: chat_metadata not available');
-        return null;
-    }
-
-    // Find the last assistant message index
-    const context = getContext();
-    const chatLog = context.chat;
-    let messageIndex = -1;
-    if (chatLog && chatLog.length > 0) {
-        for (let i = chatLog.length - 1; i >= 0; i--) {
-            if (!chatLog[i].is_user && !chatLog[i].is_system) {
-                messageIndex = i;
-                break;
-            }
+// Read only complete inline tags newer than the latest active snapshot. Bound
+// the scan on long chats and never write inline results back into the message.
+function resolveState(before = Infinity) {
+    const state = getAccumulatedTrackerState(before);
+    const inline = new Set();
+    const messages = getContext().chat || [];
+    const end = Math.min(before, messages.length);
+    if (!end || !hasActiveTrackers()) return { state, inline };
+    let floor = Math.max(0, end - 50);
+    for (const entry of getMetadata()?.trackerHistory || []) {
+        const msg = messages[entry.messageIndex];
+        if (msg && entry.messageIndex < end && (msg.swipe_id ?? 0) === (entry.swipeId ?? 0)) {
+            floor = Math.max(floor, entry.messageIndex + 1);
         }
     }
-
-    if (messageIndex < 0) {
-        log('storeTrackerResult: no assistant message found');
-        return null;
+    const remaining = new Map();
+    for (const key of getEffectiveKeys().filter(isTrackerActive)) {
+        const def = getTrackerDef(key);
+        const tag = escapeRegExp(def.bracketTag);
+        const re = new RegExp('\\[' + tag + '(?:\\||\\])[^]*?\\[/' + tag + '\\]', 'gi');
+        remaining.set(key, { re, multi: def.multiEntry });
     }
+    for (let i = end - 1; i >= floor && remaining.size; i--) {
+        const message = messages[i];
+        if (!message || message.is_user || message.is_system || !message.mes?.includes('[/')) continue;
+        for (const [key, { re, multi }] of remaining) {
+            const matches = message.mes.match(re);
+            if (!matches) continue;
+            state[key] = multi ? matches.join('\n') : matches.at(-1);
+            inline.add(key);
+            remaining.delete(key);
+        }
+    }
+    return { state, inline };
+}
 
-    // Get the active swipe_id for this message
-    const swipeId = chatLog[messageIndex]?.swipe_id ?? 0;
+function loadTrackerStateFromMetadata() {
+    const { state, inline } = resolveState();
+    latestTrackerState = state;
+    inlineKeys = inline;
+}
 
+function currentTarget(run) {
+    const context = getContext();
+    return activeRun === run && !run.controller.signal.aborted && runtimeActive()
+        && chat_metadata === run.metadata && context.chatId === run.chatId
+        && context.chat?.[run.messageIndex] === run.message
+        && (run.message.swipe_id ?? 0) === run.swipeId
+        && run.message.mes === run.text;
+}
+
+async function storeTrackerResult(run, parsed, data, persist) {
+    if (!currentTarget(run)) return null;
+    const { messageIndex, swipeId } = run;
+    const meta = getMetadata();
+    if (!meta) return null;
     if (!parsed || !Object.values(parsed).some(Boolean)) {
         log('storeTrackerResult: no parsed data to store');
         return null;
     }
-
-    // Store a complete snapshot. latestTrackerState already includes carried
-    // forward values for trackers omitted from this parsed response.
-    const data = Object.fromEntries(
-        getEffectiveKeys().map(key => [key, latestTrackerState[key] || null]),
-    );
 
     // Replace existing entry for this messageIndex+swipeId (don't accumulate across swipes)
     meta.trackerHistory = meta.trackerHistory.filter(
@@ -310,6 +302,9 @@ async function storeTrackerResult(parsed, { persist = true } = {}) {
     };
     meta.trackerHistory.push(entry);
 
+    latestTrackerState = data;
+    inlineKeys = new Set();
+
     // Trim history if it gets too long (keep last 50 entries)
     if (meta.trackerHistory.length > 50) {
         meta.trackerHistory = meta.trackerHistory.slice(-50);
@@ -322,27 +317,12 @@ async function storeTrackerResult(parsed, { persist = true } = {}) {
             await saveChatConditional();
         } catch (err) {
             logError('Failed to save chat metadata:', err);
+            if (currentTarget(run)) toastr.warning('Tracker data is visible but could not be saved.', 'White Lotus');
+            return null;
         }
     }
     log(`Stored tracker data for message ${messageIndex} swipe ${swipeId} (${Object.keys(data).length} trackers, history size: ${meta.trackerHistory.length})`);
     return entry;
-}
-
-// ============================================================
-// Swipe-Aware State Helpers
-// ============================================================
-
-/**
- * Get the accumulated tracker state from BEFORE a given message index.
- * Walks history backwards for the most recent entry with messageIndex < target
- * whose swipeId matches that message's currently active swipe.
- * Used to reset latestTrackerState before utility gen so swipe data doesn't bleed.
- *
- * @param {number} targetMessageIndex - The message index we're about to evaluate
- * @returns {object} Tracker data keyed by setting key, or empty object
- */
-function getStateBeforeMessage(targetMessageIndex) {
-    return getAccumulatedTrackerState(targetMessageIndex);
 }
 
 // ============================================================
@@ -482,77 +462,16 @@ function getRecentMessages(depth = 3) {
  * Build the previous tracker state string for the prompt.
  * Iterates all trackers from the registry.
  */
-function getPreviousStateString() {
+function getPreviousStateString(state) {
     const parts = [];
-
-    for (const [key, tracker] of Object.entries(TRACKERS)) {
-        if (latestTrackerState[key]) {
-            parts.push(`Previous ${tracker.label} state:\n${latestTrackerState[key]}`);
+    for (const key of getEffectiveKeys()) {
+        if (state[key] && isTrackerActive(key)) {
+            parts.push('Previous ' + getTrackerDef(key).label + ' state:\n' + state[key]);
         }
     }
-
-    // Custom trackers
-    for (const ct of getAllCustomTrackers()) {
-        const k = customKey(ct);
-        if (latestTrackerState[k]) {
-            parts.push(`Previous ${ct.label} state:\n${latestTrackerState[k]}`);
-        }
-    }
-
-    return parts.length > 0 ? parts.join('\n\n') : '';
+    return parts.join('\n\n');
 }
 
-// ============================================================
-// Character & World Context
-// ============================================================
-
-/**
- * Build a context string with character card info, persona, and cached world info.
- * Gives the tracker model the same world knowledge the main generation had.
- */
-function buildCharacterContext() {
-    const context = getContext();
-    const charName = context.name2 || 'Character';
-    const userName = context.name1 || 'User';
-    const parts = [];
-
-    // Pull character card fields (description, personality, scenario)
-    try {
-        const card = getCharacterCardFields();
-
-        const charParts = [];
-        if (card.description) charParts.push(card.description);
-        if (card.personality) charParts.push(`Personality: ${card.personality}`);
-        if (card.scenario)    charParts.push(`Scenario: ${card.scenario}`);
-
-        if (charParts.length > 0) {
-            parts.push(`== CHARACTER: ${charName} ==\n${charParts.join('\n')}`);
-        }
-
-        // Persona
-        if (card.persona) {
-            parts.push(`== PERSONA: ${userName} ==\n${card.persona}`);
-        }
-    } catch (err) {
-        log('Could not read character card fields:', err.message);
-    }
-
-    // Cached world info entries from last main generation
-    if (cachedWorldInfo.length > 0) {
-        const wiContent = cachedWorldInfo
-            .map(entry => entry.content?.trim())
-            .filter(Boolean)
-            .join('\n\n');
-        if (wiContent) {
-            parts.push(`== WORLD INFO ==\n${wiContent}`);
-            log(`Including ${cachedWorldInfo.length} cached world info entries in utility prompt`);
-        }
-    }
-
-    return parts.length > 0 ? parts.join('\n\n') + '\n\n' : '';
-}
-
-// ============================================================
 // Preset Prompt Helpers
 // ============================================================
 
@@ -598,14 +517,14 @@ function getTrackerPromptContent(settingKey, charName, userName) {
  *   3. Previous state (if any)
  *   4. Output rules
  */
-function buildUtilityPrompt() {
+function buildUtilityPrompt(previous) {
     const settings = getSettings();
     const context = getContext();
     const charName = context.name2 || 'Character';
     const userName = context.name1 || 'User';
 
     const recentChat = getRecentMessages(settings.utilityScanDepth || 2);
-    const previousState = getPreviousStateString();
+    const previousState = getPreviousStateString(previous);
 
     // Build the allowlist of tags valid for THIS response (only active trackers)
     const activeBuiltInTags = TRACKER_KEYS
@@ -636,6 +555,7 @@ ${recentChat}
             const rulesPrompt = findPrompt(rulesId);
             if (rulesPrompt?.content) {
                 const rulesContent = rulesPrompt.content
+                    .replace(/^- (?:Placement:|Place tracker blocks)[^\n]*\n?/gm, '')
                     .replace(/\{\{\/\/.*?\}\}/g, '')
                     .replace(/\{\{trim\}\}/gi, '')
                     .trim();
@@ -849,7 +769,6 @@ function parseUtilityResponse(rawResponse) {
 function onPromptReady(eventData) {
     if (eventData.dryRun) return;
 
-    const settings = getSettings();
     const chatMessages = eventData.chat;
     if (!Array.isArray(chatMessages)) return;
 
@@ -868,14 +787,7 @@ function onPromptReady(eventData) {
         log(`Stripped ${stripped} legacy tracker wrapper block(s)`);
     }
 
-    // Only inject state if trackers are relevant
-    const anyTrackerActive = TRACKER_KEYS.some(key => settings[key]) || getActiveCustomTrackers().length > 0;
-    if (!anyTrackerActive) return;
-
-    // Build state injection based on mode
-    const stateStr = settings.useSeparateGen
-        ? buildFormattedStateInjection()
-        : buildRawStateInjection();
+    const stateStr = getTrackerContext();
 
     if (!stateStr) return;
 
@@ -893,7 +805,7 @@ function onPromptReady(eventData) {
         content: stateStr,
     });
 
-    log(`Injected tracker state into context (${settings.useSeparateGen ? 'formatted' : 'raw'} mode)`);
+    log('Injected tracker state into context');
 }
 
 /**
@@ -903,7 +815,7 @@ function onPromptReady(eventData) {
 function buildRawStateInjection() {
     const parts = [];
     for (const key of getEffectiveKeys()) {
-        if (latestTrackerState[key]) parts.push(latestTrackerState[key]);
+        if (!inlineKeys.has(key) && isTrackerActive(key) && latestTrackerState[key]) parts.push(latestTrackerState[key]);
     }
     if (parts.length === 0) return null;
     return `[Current tracker state — use this to maintain continuity]\n${parts.join('\n')}`;
@@ -921,7 +833,7 @@ function buildFormattedStateInjection() {
 
     // Temporal — scene environment
     const temporal = latestTrackerState.trackerTemporal;
-    if (temporal) {
+    if (temporal && isTrackerActive('trackerTemporal')) {
         const m = temporal.match(/\[TEMPORAL\|([^|]+)\|([^|]+)\|([^\]]+)\]/i);
         if (m) {
             parts.push(`Time: ${m[1].trim()}, Weather: ${m[2].trim()}, Location: ${m[3].trim()}`);
@@ -930,7 +842,7 @@ function buildFormattedStateInjection() {
 
     // Status Board — per-character status (multiEntry)
     const lotus = latestTrackerState.trackerLotusBoard;
-    if (lotus) {
+    if (lotus && isTrackerActive('trackerLotusBoard')) {
         const re = /\[LOTUS\|([^|]+?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([\s\S]*?)\]\s*\[\/LOTUS\]/gi;
         const charParts = [];
         let lm;
@@ -948,7 +860,7 @@ function buildFormattedStateInjection() {
 
     // Relationships — per-character
     const rps = latestTrackerState.trackerRelationship;
-    if (rps) {
+    if (rps && isTrackerActive('trackerRelationship')) {
         const re = /\[RPS\|([^|]+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\]/gi;
         const relParts = [];
         let rm;
@@ -964,7 +876,7 @@ function buildFormattedStateInjection() {
     }
 
     // Custom trackers — raw passthrough (we don't know their field structure)
-    for (const ct of getAllCustomTrackers()) {
+    for (const ct of getActiveCustomTrackers()) {
         const k = customKey(ct);
         if (latestTrackerState[k]) {
             // Strip wrapper tags for a cleaner injection
@@ -982,6 +894,22 @@ function buildFormattedStateInjection() {
     return `[Current scene state — reference for continuity, do not reproduce these tags]\n${parts.join('\n')}`;
 }
 
+export function getTrackerContext() {
+    if (!hasActiveTrackers()) return null;
+    return getSetting('useSeparateGen') ? buildFormattedStateInjection() : buildRawStateInjection();
+}
+
+export function refreshTrackerOverlays(active) {
+    cancelScheduledOverlayRenders();
+    if (active) {
+        loadTrackerStateFromMetadata();
+        renderAllTrackerOverlays();
+    } else {
+        cancelUtilitiesGen();
+        clearAllOverlays();
+    }
+}
+
 // ============================================================
 // Generation Pipeline
 // ============================================================
@@ -992,7 +920,7 @@ function buildFormattedStateInjection() {
  * Includes Summarizer-style safety guards against race conditions.
  */
 async function runUtilitiesGen() {
-    if (isGenerating) {
+    if (activeRun) {
         log('Skipping — already generating');
         return;
     }
@@ -1035,240 +963,148 @@ async function runUtilitiesGen() {
  * Execute the utilities gen (can be called manually or automatically).
  */
 export async function executeUtilitiesGen({ persistResult = true } = {}) {
-    if (isGenerating) {
-        log('Skipping — already generating');
+    if (activeRun || !runtimeActive() || !hasActiveTrackers()) return false;
+    const context = getContext();
+    const messageIndex = context.chat?.findLastIndex(msg => !msg.is_user && !msg.is_system) ?? -1;
+    if (messageIndex < 0 || !chat_metadata) {
+        if (persistResult) toastr.info('Wait for an assistant reply before running trackers.', 'White Lotus');
         return false;
     }
-
-    if (!hasActiveTrackers()) {
-        log('No active trackers, skipping');
-        return false;
-    }
-
-    const stateBeforeRun = { ...latestTrackerState };
-    isGenerating = true;
+    const message = context.chat[messageIndex];
+    const run = {
+        messageIndex, message, swipeId: message.swipe_id ?? 0, text: message.mes,
+        chatId: context.chatId, metadata: chat_metadata, controller: new AbortController(),
+    };
+    activeRun = run;
     messagesSinceLastGen = 0;
-    isCancelled = false;
-    let success = false;
-
-    const releaseSendLock = acquireGenerationLock(cancelUtilitiesGen);
-
+    run.release = acquireGenerationLock(cancelUtilitiesGen);
+    const settings = getSettings();
+    const profileId = settings.utilityConnectionProfile;
+    let source = profileId ? 'Saved tracker profile' : 'Current model';
     try {
-        const settings = getSettings();
-
-        // ---- Swipe awareness ----
-        // Before building the prompt, revert latestTrackerState to the state
-        // from BEFORE the target message. This prevents swipe N's tracker data
-        // from bleeding into swipe N+1's "previous state" context.
-        const context = getContext();
-        const chatLog = context.chat;
-        let targetMessageIndex = -1;
-        if (chatLog && chatLog.length > 0) {
-            for (let i = chatLog.length - 1; i >= 0; i--) {
-                if (!chatLog[i].is_user && !chatLog[i].is_system) {
-                    targetMessageIndex = i;
-                    break;
-                }
-            }
-        }
-        if (targetMessageIndex >= 0) {
-            const preState = getStateBeforeMessage(targetMessageIndex);
-            for (const key of getEffectiveKeys()) {
-                latestTrackerState[key] = preState[key] || null;
-            }
-            log(`Reverted tracker state to pre-message ${targetMessageIndex} (swipe-safe)`);
-        }
-
-        const prompt = buildUtilityPrompt();
-
-        log('Running utilities gen...');
-        log('Prompt length:', prompt.length, 'chars');
-
+        const previous = resolveState(messageIndex).state;
+        const existing = getMetadata()?.trackerHistory.find(entry =>
+            entry.messageIndex === messageIndex && (entry.swipeId ?? 0) === run.swipeId);
+        const prompt = buildUtilityPrompt(previous);
         let result;
-
-        if (settings.utilityConnectionProfile) {
-            log('Using connection profile:', settings.utilityConnectionProfile);
-            try {
-                const messages = [
-                    { role: 'user', content: prompt },
-                    { role: 'assistant', content: '[' },
-                ];
-                const response = await ConnectionManagerRequestService.sendRequest(
-                    settings.utilityConnectionProfile,
-                    messages,
-                    settings.utilityMaxTokens || 2000,
-                    { extractData: true, stream: false, includePreset: false },
-                    { temperature: settings.utilityTemperature ?? 0.7 },
-                );
-                result = response?.content || '';
-                // Re-prepend the prefill character so the parser sees a complete first tag
-                if (result && !result.startsWith('[')) result = '[' + result;
-            } catch (profileErr) {
-                logError('Connection profile request failed:', profileErr);
-                log('Falling back to generateRaw...');
-                result = null;
-            }
-        }
-
-        if (!result) {
+        if (profileId) {
+            const profile = ConnectionManagerRequestService.getProfile?.(profileId);
+            if (profile?.name) source = 'Tracker profile “' + profile.name + '”';
+            const response = await ConnectionManagerRequestService.sendRequest(
+                profileId,
+                [{ role: 'user', content: prompt }, { role: 'assistant', content: '[' }],
+                settings.utilityMaxTokens || 2000,
+                { extractData: true, stream: false, includePreset: false, signal: run.controller.signal },
+                { temperature: settings.utilityTemperature ?? 0.7 },
+            );
+            result = response?.content?.trim();
+            if (result && !result.startsWith('[')) result = '[' + result;
+        } else {
             result = await generateRaw({
-                prompt: prompt,
-                instructOverride: true,
-                quietToLoud: false,
-                systemPrompt: '',
-                responseLength: settings.utilityMaxTokens || 2000,
-                trimNames: true,
+                prompt, instructOverride: !isTextCompletion(), quietToLoud: false,
+                systemPrompt: '', responseLength: settings.utilityMaxTokens || 2000, trimNames: true,
             });
         }
-
-        if (!result || typeof result !== 'string') {
-            logError('generateRaw returned empty result:', result);
-            toastr.warning('Tracker generation returned an empty response. The model may have been busy or timed out.', 'White Lotus');
-            return;
+        if (!currentTarget(run)) return false;
+        if (typeof result !== 'string' || !result.trim()) throw new Error('Empty model response.');
+        const first = result.indexOf('[');
+        const last = result.lastIndexOf(']');
+        const parsed = parseUtilityResponse(first >= 0 && last > first ? result.slice(first, last + 1) : result);
+        if (!Object.values(parsed).some(Boolean)) {
+            toastr.info('No tracker tags were found. The previous state was kept.', 'White Lotus');
+            return false;
         }
 
-        // Check if user cancelled during generation
-        if (isCancelled) {
-            log('Generation was cancelled — discarding results');
-            toastr.info('Tracker generation cancelled.', 'White Lotus');
-            return;
-        }
-
-        log('Raw response:', result.substring(0, 500));
-        log('Response total length:', result.length, 'chars');
-
-        // Strip thinking/preamble before first '[' and trailing prose after last ']'
-        const firstBracket = result.indexOf('[');
-        const lastBracket = result.lastIndexOf(']');
-        if (firstBracket > 0 || (lastBracket >= 0 && lastBracket < result.length - 1)) {
-            const before = result.length;
-            if (firstBracket > 0) result = result.slice(firstBracket);
-            if (lastBracket >= 0 && lastBracket < result.length - 1) result = result.slice(0, lastBracket + 1);
-            log(`Stripped non-tag content: ${before} → ${result.length} chars`);
-        }
-
-        // Log closing tag detection for each ACTIVE tracker only
-        const closingTags = {};
-        for (const [key, tracker] of Object.entries(TRACKERS)) {
-            if (!isTrackerActive(key)) continue;
-            closingTags[key] = result.includes(`[/${tracker.bracketTag}]`);
-        }
-        for (const ct of getActiveCustomTrackers()) {
-            closingTags[customKey(ct)] = result.includes(`[/${ct.tag}]`);
-        }
-        log('Closing tags found:', closingTags);
-
-        // Parse
-        const parsed = parseUtilityResponse(result);
-        const parsedSummary = {};
-        for (const key of getEffectiveKeys()) {
-            if (!isTrackerActive(key)) continue;
-            parsedSummary[key] = parsed[key] ? `${parsed[key].length} chars` : 'null';
-        }
-        log('Parsed sections:', parsedSummary);
-
-        // Missing sections carry forward the state from before this run rather
-        // than disappearing after a partial model response.
-        for (const key of getEffectiveKeys()) {
-            latestTrackerState[key] = parsed[key] || stateBeforeRun[key] || latestTrackerState[key] || null;
-        }
-
-        // Store in metadata + render overlay (new architecture)
-        const hasData = Object.values(parsed).some(v => v !== null);
-        if (hasData) {
-            const storedEntry = await storeTrackerResult(parsed, { persist: persistResult });
-            if (storedEntry) {
-                success = true;
-                $(`#chat .mes[mesid="${storedEntry.messageIndex}"] .${OVERLAY_CLASS}-wrapper[data-wl-tracker-group]`).remove();
-                renderTrackerOverlay(storedEntry);
-                log('Utilities gen complete');
-            }
-        } else {
-            log('No tracker data parsed from response — model may have produced unexpected format');
-            toastr.info('Tracker generation completed but no data could be parsed. Check console for the raw response.', 'White Lotus');
-        }
-
-    } catch (err) {
-        logError('Utilities gen failed:', err);
-        toastr.error(`Tracker generation failed: ${err.message || 'Unknown error'}`, 'White Lotus');
+        // A rerun may retain missing fields from this exact swipe only.
+        const data = Object.fromEntries(getEffectiveKeys().map(key =>
+            [key, parsed[key] || existing?.data?.[key] || previous[key] || null]));
+        const entry = await storeTrackerResult(run, parsed, data, persistResult);
+        if (!entry || !currentTarget(run)) return false;
+        $('#chat .mes[mesid="' + messageIndex + '"] .' + OVERLAY_CLASS + '-wrapper[data-wl-tracker-group]').remove();
+        renderTrackerOverlay(entry);
+        return true;
+    } catch (error) {
+        if (!currentTarget(run)) return false;
+        logError('Tracker request failed:', error);
+        const detail = profileId ? ' No other connection was tried.' : '';
+        toastr.error(source + ' failed. ' + (error.message || 'Unknown error') + detail,
+            'White Lotus', { escapeHtml: true });
+        return false;
     } finally {
-        if (!success) {
-            latestTrackerState = stateBeforeRun;
-        }
-        isGenerating = false;
-        isCancelled = false;
-        releaseSendLock();
+        finishRun(run);
     }
-
-    return success;
 }
 
-/**
- * Manually trigger utilities gen (for button or slash command).
- */
-export async function triggerManualGen() {
-    return await executeUtilitiesGen();
+function finishRun(run) {
+    if (activeRun !== run) return;
+    activeRun = null;
+    run.release();
 }
 
-/**
- * Cancel a running utilities gen. Results will be discarded.
- */
+export function triggerManualGen() {
+    return executeUtilitiesGen();
+}
+
 export function cancelUtilitiesGen() {
-    if (!isGenerating) return;
-    isCancelled = true;
-    log('Generation cancelled by user');
+    const run = activeRun;
+    if (!run) return;
+    run.controller.abort();
+    finishRun(run);
 }
 
-/**
- * Check if utilities gen is currently running.
- */
 export function isUtilitiesGenRunning() {
-    return isGenerating;
+    return !!activeRun;
 }
 
 // ============================================================
 // Initialization
 // ============================================================
 
-/** Regex to detect any tracker bracket tags in message content.
- *  Built from ALL_BRACKET_TAGS registry. */
-const TRACKER_TAG_RE = new RegExp(
-    `\\[(?:${ALL_BRACKET_TAGS.join('|')})[|\\]]`, 'i',
-);
-
-/**
- * Wire up event hooks for the utilities pipeline.
- * Called from index.js during init.
- *
- * @param {() => boolean} isActiveCheck - Function that returns whether WL preset is active
- */
 export function initUtilitiesGen(isActiveCheck) {
-    // Capture triggered world info entries for use in utility gen prompts
-    eventSource.on(event_types.WORLD_INFO_ACTIVATED, (entries) => {
-        if (!isActiveCheck()) return;
-        cachedWorldInfo = Array.isArray(entries) ? entries : [];
-        if (cachedWorldInfo.length > 0) {
-            log(`Cached ${entries.length} world info entries from main generation`);
+    runtimeActive = isActiveCheck;
+    eventSource.on(event_types.GENERATION_AFTER_COMMANDS, (type, options, dryRun) => {
+        if (dryRun || !isActiveCheck() || !hasActiveTrackers()) return;
+        storyType = type || 'normal';
+        if (storyType === 'swipe' || storyType === 'regenerate') {
+            const messages = getContext().chat;
+            const last = messages?.at(-1);
+            if (last && !last.is_system && !last.is_user) {
+                const prior = resolveState(messages.length - 1);
+                latestTrackerState = prior.state;
+                inlineKeys = prior.inline;
+            }
         }
+    });
+    eventSource.on(event_types.GENERATION_STOPPED, () => {
+        if (isActiveCheck() && (storyType === 'swipe' || storyType === 'regenerate')) loadTrackerStateFromMetadata();
     });
 
     // After main generation completes
-    eventSource.on(event_types.MESSAGE_RECEIVED, async () => {
+    eventSource.on(event_types.MESSAGE_RECEIVED, async (messageId, type) => {
         if (!isActiveCheck()) return;
 
         const settings = getSettings();
 
+        if (type === 'first_message' || !hasActiveTrackers()) return;
         if (settings.useSeparateGen) {
             // ST awaits this event. Metadata is mutated here and persisted by
             // the normal post-message save after the sidecar completes.
             await runUtilitiesGen();
+        } else {
+            loadTrackerStateFromMetadata();
         }
-        // Preset mode: LLM writes tags inline, regex styles them.
-        // No reloadCurrentChat needed — ST renders regex on its own.
     });
 
     // Rebuild overlays when chat renders (ephemeral DOM elements)
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        if (!isActiveCheck()) {
+            cancelUtilitiesGen();
+            cancelScheduledOverlayRenders();
+            messagesSinceLastGen = 0;
+            latestTrackerState = {};
+            inlineKeys.clear();
+            return;
+        }
         resetTrackerState();
         scheduleFullOverlayRender(isActiveCheck);
     });
@@ -1285,48 +1121,23 @@ export function initUtilitiesGen(isActiveCheck) {
             // Clear the overlay for the swiped message
             $(`#chat .mes[mesid="${numericId}"] .${OVERLAY_CLASS}-wrapper[data-wl-tracker-group]`).remove();
 
-            // Look up tracker data for the now-active swipe
-            const meta = getMetadata();
-            const context = getContext();
-            const msg = context.chat?.[numericId];
-            const activeSwipeId = msg?.swipe_id ?? 0;
-
-            if (meta) {
-                const matchingEntry = meta.trackerHistory.find(
-                    e => e.messageIndex === numericId && (e.swipeId ?? 0) === activeSwipeId,
-                );
-
-                if (matchingEntry?.data) {
-                    const restoredState = getAccumulatedTrackerState(numericId + 1);
-                    // This swipe has tracker data — render it and update state
-                    for (const key of getEffectiveKeys()) {
-                        latestTrackerState[key] = restoredState[key] || null;
-                    }
-                    renderTrackerOverlay(matchingEntry);
-                    log(`Restored tracker overlay for message ${numericId} swipe ${activeSwipeId}`);
-                } else {
-                    // No data for this swipe — revert to state before this message
-                    const preState = getStateBeforeMessage(numericId);
-                    for (const key of getEffectiveKeys()) {
-                        latestTrackerState[key] = preState[key] || null;
-                    }
-                    log(`No tracker data for message ${numericId} swipe ${activeSwipeId} — reverted to pre-message state`);
-                }
-            }
+            if (activeRun && !currentTarget(activeRun)) cancelUtilitiesGen();
+            loadTrackerStateFromMetadata();
+            renderTrackerOverlayForMessage(numericId);
         });
     }
 
-    // Also rebuild after individual messages render
-    if (event_types.MESSAGE_RENDERED) {
-        eventSource.on(event_types.MESSAGE_RENDERED, (messageIndex) => {
-            if (!isActiveCheck()) return;
+    const rendered = event_types.CHARACTER_MESSAGE_RENDERED || event_types.MESSAGE_RENDERED;
+    if (rendered) {
+        eventSource.on(rendered, (messageIndex) => {
+            if (!isActiveCheck() || !chat_metadata?.whiteLotus?.trackerHistory?.length) return;
             scheduleMessageOverlayRender(messageIndex, isActiveCheck);
         });
     }
 
     // Context injection before sending to main LLM
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, (eventData) => {
-        if (!isActiveCheck()) return;
+        if (isTextCompletion() || !isActiveCheck()) return;
         onPromptReady(eventData);
     });
 

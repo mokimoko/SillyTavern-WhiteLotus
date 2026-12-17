@@ -1,7 +1,9 @@
 import { eventSource, event_types } from '../../../../../script.js';
 import { getChatCompletionModel, oai_settings, promptManager } from '../../../../openai.js';
 import { power_user } from '../../../../power-user.js';
-import { countTokensOpenAIAsync } from '../../../../tokenizers.js';
+import { countTokensOpenAIAsync, getTokenCountAsync } from '../../../../tokenizers.js';
+import { getTextGenModel, textgenerationwebui_settings as textSettings } from '../../../../textgen-settings.js';
+import { getTextPreset, isTextCompletion } from './textPreset.js';
 import { ConnectionManagerRequestService } from '../../../../extensions/shared.js';
 
 import { createLogger } from './debug.js';
@@ -22,6 +24,7 @@ const PB_CONDITIONAL_MACRO_RE = /\{\{\s*(?:if\b|else\b|\/if\b|getvar::|outlet::|
 const WL_CATEGORY_MAP = buildCategoryMap();
 const CATEGORY_ORDER = {
     [PRESET_MODES.WHITE_LOTUS]: ['Main', 'Core', 'Parameters', 'Tweaks', 'Fixes', 'Tools', 'NSFW', 'Trackers'],
+    [PRESET_MODES.CHRYSANTHEMUM]: ['Preset'],
     [PRESET_MODES.PLUM_BLOSSOM]: ['Constant', 'Conditional', 'Analysis'],
 };
 
@@ -79,7 +82,7 @@ function clonePreparedPrompts(collection) {
 
 function installPromptCollectionObserver() {
     if (!promptManager || typeof promptManager.getPromptCollection !== 'function') {
-        logError('Prompt Manager is unavailable; last-payload measurement is disabled.');
+        logError('Prompt Manager is unavailable; Chat Completion measurement is disabled.');
         return false;
     }
 
@@ -132,6 +135,7 @@ function getOwnedPromptMap() {
 }
 
 function getCategory(mode, identifier, sourceContent) {
+    if (mode === PRESET_MODES.CHRYSANTHEMUM) return 'Preset';
     if (mode === PRESET_MODES.PLUM_BLOSSOM) {
         if (identifier === PB_ANALYZE_SCENE_PROMPT_ID) return 'Analysis';
         return PB_CONDITIONAL_MACRO_RE.test(sourceContent) ? 'Conditional' : 'Constant';
@@ -148,23 +152,37 @@ function hashString(hash, value) {
     return result >>> 0;
 }
 
+// PB can have hundreds of KB of prompt text. Reuse unchanged per-prompt
+// hashes while still detecting edits made in place by Prompt Manager.
+const promptHashes = new WeakMap();
+function contentHash(prompt) {
+    const old = promptHashes.get(prompt);
+    if (old && old.text === prompt.content) return old.hash;
+    const hash = hashString(2166136261, prompt.content).toString(16);
+    promptHashes.set(prompt, { text: prompt.content, hash });
+    return hash;
+}
+
 function getCurrentFingerprint(mode) {
+    if (isTextCompletion()) {
+        const enabled = getTextPreset()?.order.filter(p => p.enabled).map(p => p.identifier);
+        const backend = textSettings.type;
+        return ['text', contextRevision, backend, getTextGenModel(),
+            power_user.tokenizer, enabled?.join(',')].join('|');
+    }
     let hash = 2166136261;
     const activeOrder = promptManager?.getPromptOrderForCharacter?.(promptManager.activeCharacter);
     const order = Array.isArray(activeOrder) ? activeOrder : [];
     const prompts = Array.isArray(oai_settings.prompts) ? oai_settings.prompts : [];
-    const contentById = new Map(prompts.map(prompt => [
-        String(prompt?.identifier || ''),
-        typeof prompt?.content === 'string' ? prompt.content : '',
-    ]));
+    const byId = new Map(prompts.map(prompt => [prompt.identifier, prompt]));
 
     for (const entry of order) {
-        const identifier = String(entry?.identifier || '');
-        const content = contentById.get(identifier) || '';
-        if (!identifier || !content.trim()) continue;
+        const identifier = entry?.identifier;
+        const prompt = byId.get(identifier);
+        if (!identifier || typeof prompt?.content !== 'string' || !prompt.content.length) continue;
         const enabled = !!entry?.enabled;
         hash = hashString(hash, `${identifier}\0${enabled ? '1' : '0'}\0`);
-        if (enabled) hash = hashString(hash, `${content}\0`);
+        if (enabled) hash = hashString(hash, contentHash(prompt));
     }
 
     return [
@@ -204,7 +222,7 @@ function buildCountGroups(mode, prompts, ownedPromptMap) {
     return [...groups.values()];
 }
 
-async function countPreparedPayload(mode, prompts) {
+async function countPreparedPayload(mode, prompts, ticket) {
     const ownedPromptMap = getOwnedPromptMap();
     const groups = buildCountGroups(mode, prompts, ownedPromptMap);
     const categories = {};
@@ -212,6 +230,7 @@ async function countPreparedPayload(mode, prompts) {
     // Avoid bursting one tokenizer request per uncached prompt all at once.
     const counts = [];
     for (const group of groups) {
+        if (ticket !== measurementTicket) return null;
         const content = group.contents.join(group.separator).trim();
         if (!content) {
             counts.push({ category: group.category, tokens: 0 });
@@ -232,14 +251,19 @@ async function countPreparedPayload(mode, prompts) {
     };
 }
 
+function measurementKey(mode) {
+    return mode === PRESET_MODES.CHRYSANTHEMUM ? mode + '|' + oai_settings.preset_settings_openai : mode;
+}
+
 function startGeneration(generationType, _options, dryRun) {
-    const mode = getActiveMode();
-    pendingGeneration = mode ? {
+    const mode = isTextCompletion() ? null : getActiveMode();
+    pendingGeneration = mode && !dryRun && NARRATIVE_GENERATION_TYPES.has(normalizeGenerationType(generationType)) ? {
         mode,
         generationType: normalizeGenerationType(generationType),
         dryRun: !!dryRun,
         prompts: [],
         consumed: false,
+        key: measurementKey(mode),
         fingerprint: getCurrentFingerprint(mode),
     } : null;
 }
@@ -255,10 +279,10 @@ function handlePromptReady(eventData) {
 
     const ticket = ++measurementTicket;
     const snapshot = { ...pending, prompts: pending.prompts.map(prompt => ({ ...prompt })) };
-    void countPreparedPayload(snapshot.mode, snapshot.prompts)
+    void countPreparedPayload(snapshot.mode, snapshot.prompts, ticket)
         .then(result => {
-            if (ticket !== measurementTicket) return;
-            measurements.set(snapshot.mode, {
+            if (!result || ticket !== measurementTicket) return;
+            measurements.set(snapshot.key, {
                 ...result,
                 fingerprint: snapshot.fingerprint,
                 measuredAt: Date.now(),
@@ -268,6 +292,48 @@ function handlePromptReady(eventData) {
             flashBadge();
         })
         .catch(error => logError('Failed to measure the last preset payload:', error));
+}
+
+const TEXT_MEASUREMENT = 'white-lotus-text';
+
+// Group before tokenizing so a TC backend only sees one request per populated category.
+// Ignore any blocks the context budget or another extension removed from the final prompt.
+export async function measureTextPayload(blocks, prompt) {
+    const ticket = ++measurementTicket;
+    const fingerprint = getCurrentFingerprint(PRESET_MODES.WHITE_LOTUS);
+    const normalized = prompt.replace(/\s+/g, ' ');
+    let cursor = 0;
+    let missing = false;
+    const groups = new Map();
+    for (const { identifier, content } of blocks) {
+        const needle = content.replace(/\s+/g, ' ');
+        // Only the small history injections can appear out of preset order.
+        let index = normalized.indexOf(needle, cursor);
+        if (index < 0 && cursor && needle.length > 24) index = normalized.indexOf(needle);
+        if (index < 0) {
+            missing = true;
+            continue;
+        }
+        cursor = Math.max(cursor, index + needle.length);
+        const category = WL_CATEGORY_MAP[identifier] || 'Core';
+        if (!groups.has(category)) groups.set(category, []);
+        groups.get(category).push(content);
+    }
+    const categories = {};
+    try {
+        for (const [category, lines] of groups) {
+            if (ticket !== measurementTicket || !isTextCompletion()) return;
+            const tokens = await getTokenCountAsync(lines.join('\n'), 0);
+            categories[category] = Math.max(0, Number(tokens) || 0);
+        }
+        if (ticket !== measurementTicket || !isTextCompletion()) return;
+        const total = Object.values(categories).reduce((sum, n) => sum + n, 0);
+        measurements.set(TEXT_MEASUREMENT, { fingerprint, total, categories, missing });
+        onUpdated();
+        flashBadge();
+    } catch (error) {
+        logError('Failed to measure the Text Completion payload:', error);
+    }
 }
 
 function markContextChanged() {
@@ -346,9 +412,11 @@ export function renderPayloadCounter(mode, isPresetActive) {
     if (title) {
         title.textContent = mode === PRESET_MODES.PLUM_BLOSSOM
             ? 'Last story payload'
-            : 'Last preset payload';
+            : isTextCompletion() ? 'Estimated preset payload' : 'Last preset payload';
     }
-    const measurement = measurements.get(mode);
+    const measurement = isTextCompletion()
+        ? (isPresetActive ? measurements.get(TEXT_MEASUREMENT) : null)
+        : measurements.get(measurementKey(mode));
     const stale = !!measurement && measurement.fingerprint !== getCurrentFingerprint(mode);
     footer?.classList.toggle('wl-payload-stale', stale);
 
@@ -381,10 +449,15 @@ export function renderPayloadCounter(mode, isPresetActive) {
     badge.textContent = `${formatTokens(measurement.total)}${stale ? '*' : ''}`;
     footer?.setAttribute('title', stale
         ? 'Controls, context, or model changed. The value will refresh after the next message.'
+        : measurement.missing ? 'Some instructions could not be matched. Check your context limit and template anchors.'
+        : isTextCompletion() ? 'Estimated from matching White Lotus instructions in the outgoing text.'
         : 'Measured from the last narrative request using SillyTavern’s active tokenizer.');
 
     if (!breakdown) return;
     const rows = [];
+    if (measurement.missing) {
+        rows.push('<span class="wl-payload-status">Some instructions were missing or reformatted. Check context space and template anchors.</span>');
+    }
     if (stale) {
         rows.push('<span class="wl-payload-status">Changed since last request · refreshes next message</span>');
     }
@@ -407,12 +480,13 @@ export function initPayloadCounter(activeModeGetter, updateCallback) {
     if (initialized) return;
     initialized = true;
 
-    if (!installPromptCollectionObserver()) return;
+    installPromptCollectionObserver();
     eventSource.on(event_types.GENERATION_AFTER_COMMANDS, startGeneration);
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, handlePromptReady);
     eventSource.on(event_types.CHAT_CHANGED, markContextChanged);
 
     for (const eventType of [
+        event_types.MAIN_API_CHANGED,
         event_types.OAI_PRESET_CHANGED_AFTER,
         event_types.CHATCOMPLETION_SOURCE_CHANGED,
         event_types.CHATCOMPLETION_MODEL_CHANGED,

@@ -283,7 +283,7 @@ export const UI_SECTIONS = [
         type: 'toggles',
         category: 'Trackers',
         suffix: `<div class="wl-control-row wl-tracker-actions">
-            <button class="wl-btn" id="wl-run-trackers" title="Manually run tracker evaluation">Run Trackers</button>
+            <button class="wl-btn" id="wl-run-trackers" title="Make one separate model request for the enabled trackers">Run Trackers</button>
         </div>`,
     },
 ];

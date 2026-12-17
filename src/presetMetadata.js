@@ -6,10 +6,12 @@ export const PRESET_SCHEMA_VERSION = 1;
 export const PRESET_IDS = Object.freeze({
     WHITE_LOTUS: 'white-lotus',
     PLUM_BLOSSOM: 'plum-blossom',
+    CHRYSANTHEMUM: 'chrysanthemum',
 });
 
 /** Stable ST preset names. ST also uses these names for the JSON filenames. */
 export const PRESET_NAMES = Object.freeze({
+    CHRYSANTHEMUM: '❁ 𝐶ℎ𝑟𝑦𝑠𝑎𝑛𝑡ℎ𝑒𝑚𝑢𝑚 ❁',
     WHITE_LOTUS: '·༻· 𝑊ℎ𝑖𝑡𝑒 𝐿𝑜𝑡𝑢𝑠 ﹒ ᴍᴏᴏɴʟɪᴛ ꜱᴜᴛʀᴀ ·༺·',
     PLUM_BLOSSOM: '❀。𝑃𝑙𝑢𝑚 𝐵𝑙𝑜𝑠𝑠𝑜𝑚 ﹒ ꜱᴘʀɪɴɢ ᴘᴀᴠɪʟɪᴏɴ ❀°',
 });

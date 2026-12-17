@@ -5,13 +5,14 @@
 // Adding a new toggle/group/tracker to the registry auto-wires it
 // into the panel, preset controls, payload counter, and settings.
 
-import { eventSource, event_types, saveSettingsDebounced } from '../../../../script.js';
+import { eventSource, event_types, saveSettingsDebounced, main_api } from '../../../../script.js';
 import { oai_settings } from '../../../openai.js';
 import { ConnectionManagerRequestService } from '../../../extensions/shared.js';
 
 import { ensureSettings, getSettings, getSetting, setSetting } from './src/settings.js';
 import {
     initGenerationHooks,
+    applyAllSettings,
     applyToggle,
     applyExclusiveGroup,
     applyTrackerToggle,
@@ -20,17 +21,21 @@ import {
 } from './src/presetBridge.js';
 import {
     initUtilitiesGen,
-    resetTrackerState,
+    cancelUtilitiesGen,
+    isUtilitiesGenRunning,
     triggerManualGen,
     hasActiveTrackers,
+    refreshTrackerOverlays,
 } from './src/utilitiesGen.js';
+import { isTextCompletion, getTextPreset, ensureTextPreset } from './src/textPreset.js';
+import { initTextCompletion, clearTextPrompts } from './src/textCompletion.js';
 // UI modules (presetDrawer, userSettingsDrawer, personaLore, charDrawer,
 // worldInfoDrawer, chatDesign) have moved to the UI Bedazzler extension.
 
 // Module registry — single source of truth for all modules
 import {
     TOGGLES, EXCLUSIVE_GROUPS, TRACKERS, INFRA, UI_SECTIONS,
-    TOGGLE_KEYS, TRACKER_KEYS, GROUP_KEYS,
+    TRACKER_KEYS,
     getTogglesByCategory, getGroupOptions,
     classifyPromptOrder,
 } from './src/moduleRegistry.js';
@@ -79,13 +84,20 @@ import {
 } from './src/plumBlossomActions.js';
 import {
     PRESET_MODES,
-    getPresetModeAvailability,
+    chrysMenuLabel,
+    getPresetChoices,
     selectPresetMode,
 } from './src/presetModeSwitcher.js';
 import {
     initPromptControlOwnership,
     refreshPromptControlOwnership,
 } from './src/promptControlOwnership.js';
+import {
+    buildChrysControls, changeChrysOption, detectChrysanthemum, refreshChrysControls,
+} from './src/chrysanthemum.js';
+import {
+    BUNDLED_CHRYS_VERSION, getChrysanthemumInstallState, installBundledChrysanthemum,
+} from './src/chrysanthemumInstaller.js';
 import { initPayloadCounter, renderPayloadCounter } from './src/payloadCounter.js';
 
 const { log, logError } = createLogger();
@@ -96,6 +108,7 @@ const { log, logError } = createLogger();
 
 let isWhiteLotusActive = false;
 let isPlumBlossomActive = false;
+let chrys = null;
 // Runtime suspend (not persisted): while set, White Lotus / Plum Blossom act as
 // if no supported preset is active — generation hooks, separate-gen, and the
 // Prompt Manager ownership lock all stand down. The UI Bedazzler "Preset Drawer
@@ -109,12 +122,11 @@ let detectedVariant = null;
 let detectedPlumVersion = null;
 let modeSwitchInProgress = false;
 let panelMode = PRESET_MODES.WHITE_LOTUS;
+let lastTextMode = false;
+let loadingTextPreset = false;
 
 function refreshPayloadDisplay() {
-    const active = panelMode === PRESET_MODES.PLUM_BLOSSOM
-        ? isPlumBlossomActive
-        : isWhiteLotusActive;
-    renderPayloadCounter(panelMode, active);
+    renderPayloadCounter(panelMode, panelMode === getActivePresetMode());
 }
 
 // ============================================================
@@ -128,6 +140,11 @@ function refreshPayloadDisplay() {
  * Returns: { active, version, variant }
  */
 function detectWhiteLotusPreset() {
+    if (isTextCompletion()) {
+        const bundle = getTextPreset();
+        return { active: !!bundle && !!getSetting('textCompletionEnabled'), version: bundle?.version, variant: 'Text Completion' };
+    }
+    if (main_api !== 'openai') return { active: false, version: null, variant: null };
     const order = getActivePromptOrder();
     const { state } = classifyPromptOrder(order);
     const metadata = getPresetMetadata({ extensions: oai_settings.extensions });
@@ -152,6 +169,7 @@ function detectWhiteLotusPreset() {
 
 /** Detect a compatible Plum Blossom preset from identity plus state-machine prompts. */
 function detectPlumBlossomPreset() {
+    if (main_api !== 'openai') return { active: false, version: null };
     const metadata = getPresetMetadata({ extensions: oai_settings.extensions });
     if (metadata && metadata.id !== PRESET_IDS.PLUM_BLOSSOM) {
         return { active: false, version: null };
@@ -170,49 +188,69 @@ function detectPlumBlossomPreset() {
     return { active, version };
 }
 
+async function enableTextPreset() {
+    if (!isTextCompletion() || !getSetting('textCompletionEnabled')) return false;
+    if (!getTextPreset()) {
+        const first = !loadingTextPreset;
+        loadingTextPreset = true;
+        try {
+            await ensureTextPreset();
+        } catch (error) {
+            if (first) {
+                setSetting('textCompletionEnabled', false);
+                logError('Failed to load White Lotus for Text Completion', error);
+                toastr.error(error.message, 'White Lotus');
+            }
+        } finally {
+            loadingTextPreset = false;
+        }
+    }
+    if (!isTextCompletion()) return false;
+    if (!lastTextMode || !isWhiteLotusActive) refreshPresetDetection();
+    return isWhiteLotusActive && !isSuspended && getSetting('textCompletionEnabled');
+}
+
 function refreshPresetDetection() {
+    const textMode = isTextCompletion();
+    const apiChanged = lastTextMode !== textMode;
+    lastTextMode = textMode;
+    if (apiChanged && !textMode) panelMode = getSetting('panelMode');
+    if (textMode && getSetting('textCompletionEnabled') && !getTextPreset() && !loadingTextPreset) {
+        void enableTextPreset();
+    }
     const wasActive = isWhiteLotusActive;
     const wasPlumActive = isPlumBlossomActive;
     const prevVersion = detectedVersion;
+    chrys = main_api === 'openai'
+        ? detectChrysanthemum(oai_settings, getActivePromptOrder(), oai_settings.preset_settings_openai)
+        : null;
     const detection = detectWhiteLotusPreset();
-    isWhiteLotusActive = detection.active;
+    isWhiteLotusActive = !chrys && detection.active;
     detectedVersion = detection.version;
     detectedVariant = detection.variant;
     const plumDetection = detectPlumBlossomPreset();
-    isPlumBlossomActive = plumDetection.active;
+    isPlumBlossomActive = !chrys && plumDetection.active;
     detectedPlumVersion = plumDetection.version;
 
     // Supported presets follow their matching view. Unrelated presets do not
-    // change the user's remembered WL/PB panel mode.
-    const detectedMode = isPlumBlossomActive
-        ? PRESET_MODES.PLUM_BLOSSOM
-        : isWhiteLotusActive ? PRESET_MODES.WHITE_LOTUS : null;
-    if (detectedMode && panelMode !== detectedMode) {
+    // change the user's remembered panel mode.
+    const detectedMode = getDetectedPresetMode();
+    if (textMode) {
+        panelMode = PRESET_MODES.WHITE_LOTUS;
+    } else if (detectedMode && panelMode !== detectedMode) {
         panelMode = detectedMode;
         setSetting('panelMode', panelMode);
     }
 
-    if (isWhiteLotusActive && !wasActive) {
-        log('White Lotus preset detected ✓',
-            detectedVersion ? `v${detectedVersion}` : '(unversioned)',
-            detectedVariant ? `[${detectedVariant}]` : '');
-        applySettingsToPreset();
-        updateTriggerButton();
-    } else if (isWhiteLotusActive && wasActive && detectedVersion !== prevVersion) {
-        // Switched between WL preset versions — re-apply stored settings
-        log('White Lotus preset version changed:',
-            prevVersion ? `v${prevVersion}` : '(unversioned)', '→',
-            detectedVersion ? `v${detectedVersion}` : '(unversioned)');
-        applySettingsToPreset();
-        updateTriggerButton();
-    } else if (!isWhiteLotusActive && wasActive) {
-        log('White Lotus preset no longer active');
-        detectedVersion = null;
-        detectedVariant = null;
-        updateTriggerButton();
+    if (isWhiteLotusActive && !isSuspended && (!wasActive || apiChanged || detectedVersion !== prevVersion)) {
+        applyAllSettings(getSettings());
+    }
+    if (apiChanged || wasActive !== isWhiteLotusActive) {
+        cancelUtilitiesGen();
+        refreshTrackerOverlays(isWhiteLotusActive && !isSuspended);
     }
 
-    if (isPlumBlossomActive) {
+    if (isPlumBlossomActive && !isSuspended) {
         syncNativePlumDebug();
         syncNativePlumActions();
         if ((oai_settings.prompts || []).some(prompt => prompt.identifier === PB_ANALYZE_SCENE_PROMPT_ID)) {
@@ -229,41 +267,41 @@ function refreshPresetDetection() {
     updateTriggerButton();
     refreshPromptControlOwnership();
 
-    // Keep the installer button label in sync with install/version state
-    updateInstallerButton();
-
     // Refresh panel UI when open (handles pinned panel on preset switch)
     if (isPanelOpen) {
         refreshPanelUI();
     }
 }
 
-/**
- * Apply stored extension settings TO the preset's prompt order.
- * Called when WL becomes active — ensures the preset reflects user's saved settings
- * rather than overwriting them with whatever the preset file has.
- */
-function applySettingsToPreset() {
-    const settings = getSettings();
-
-    for (const key of TOGGLE_KEYS) {
-        applyToggle(key, !!settings[key]);
-    }
-
-    for (const key of TRACKER_KEYS) {
-        applyTrackerToggle(key, !!settings[key]);
-    }
-
-    for (const key of GROUP_KEYS) {
-        applyExclusiveGroup(key, settings[key]);
-    }
-
-    log('Applied stored settings to preset');
-}
-
 // ============================================================
 // Trigger Button
 // ============================================================
+
+// Build the three static SVG shapes once. Neither the preset name nor
+// user-provided prompt content is inserted into this markup.
+function petalRing(count, shape) {
+    return Array.from({ length: count }, (_, i) =>
+        `<g transform="rotate(${i * 360 / count})">${shape}</g>`).join('');
+}
+
+const PRESET_FLOWERS = {
+    [PRESET_MODES.WHITE_LOTUS]: '<path d="M16 23C10 17 10 10 16 3C22 10 22 17 16 23Z M16 23C9 22 5 15 5 8C8 9 10 10 12 13M16 23C23 22 27 15 27 8C24 9 22 10 20 13M16 23Q5 25 1 14L6 15.5M16 23Q27 25 31 14L26 15.5"/>',
+    [PRESET_MODES.PLUM_BLOSSOM]: `<g transform="translate(16 14.7)">
+        ${petalRing(5, '<path d="M-3.82 -5.26 C-6.6 -9.75 -4.12 -13.45 0 -13.45 S6.6 -9.75 3.82 -5.26 M0 -1.45V-4.6"/><circle cy="-4.9" r=".94" fill="currentColor" stroke="none"/>')}
+        <circle r="1.45"/></g>`,
+    [PRESET_MODES.CHRYSANTHEMUM]: `<g transform="translate(16 14)">
+        ${petalRing(12, '<path d="M-1.735 -6.475 C-2.27 -9.4 -2.98 -13.37 0 -13.37 S2.27 -9.4 1.735 -6.475"/>')}
+        ${petalRing(6, '<path d="M-1.35 -2.34 C-3.1 -4.5 -2.78 -7.05 0 -7.05 S3.1 -4.5 1.35 -2.34"/>')}
+        <circle r="1.65"/></g>`,
+};
+
+function flowerIcon(className, mode) {
+    const stroke = mode === PRESET_MODES.CHRYSANTHEMUM ? 1.03 : 1.15;
+    return `<svg class="${className}" viewBox="0 0 32 28" width="20" height="20" fill="none" aria-hidden="true"
+                 stroke="currentColor" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round">
+        ${PRESET_FLOWERS[mode]}
+    </svg>`;
+}
 
 function createTriggerButton() {
     if (document.getElementById('wl-trigger-btn')) return;
@@ -271,19 +309,6 @@ function createTriggerButton() {
     const btn = document.createElement('div');
     btn.id = 'wl-trigger-btn';
     btn.title = 'White Lotus';
-    btn.innerHTML = `
-        <svg class="wl-lotus-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 13.5c0 1.5.5 3 1.5 3.5" opacity="0.4"/>
-            <path d="M21 13.5c0 1.5-.5 3-1.5 3.5" opacity="0.4"/>
-            <path d="M4.5 11c-.3 2 .3 4.5 2 6 .5.5 1.5.8 2.5.3"/>
-            <path d="M19.5 11c.3 2-.3 4.5-2 6-.5.5-1.5.8-2.5.3"/>
-            <path d="M7 7.5c-.6 2.5-.3 5.5 1.5 7.5.7.7 1.8 1 3.5.5"/>
-            <path d="M17 7.5c.6 2.5.3 5.5-1.5 7.5-.7.7-1.8 1-3.5.5"/>
-            <path d="M12 4c-2 3-3 6-3 8.5S11 16 12 16s3-1 3-3.5S14 7 12 4z" fill="currentColor" fill-opacity="0.15" stroke="currentColor"/>
-            <circle cx="12" cy="11" r="1.2" fill="currentColor" fill-opacity="0.5" stroke="none"/>
-            <path d="M12 20v-4"/>
-        </svg>
-    `;
     btn.addEventListener('click', () => {
         togglePanel();
     });
@@ -295,8 +320,18 @@ function updateTriggerButton() {
     const btn = document.getElementById('wl-trigger-btn');
     if (!btn) return;
 
-    btn.classList.toggle('wl-active', isWhiteLotusActive || isPlumBlossomActive);
-    if (isPlumBlossomActive) {
+    // Keep the same flower while the preset drawer temporarily pauses controls.
+    const flower = getDetectedPresetMode() || PRESET_MODES.WHITE_LOTUS;
+    if (btn.dataset.wlFlower !== flower) {
+        btn.innerHTML = flowerIcon('wl-lotus-icon', flower);
+        btn.dataset.wlFlower = flower;
+        const headerIcon = document.querySelector('#wl-mode-trigger .wl-mode-flower');
+        if (headerIcon) headerIcon.outerHTML = flowerIcon('wl-mode-flower', flower);
+    }
+    btn.classList.toggle('wl-active', !!getActivePresetMode());
+    if (chrys) {
+        btn.title = chrys.label + (isSuspended ? ' (Paused)' : ' (Active)');
+    } else if (isPlumBlossomActive) {
         btn.title = `Plum Blossom${detectedPlumVersion ? ` ${detectedPlumVersion}` : ''} (Active)`;
     } else if (isWhiteLotusActive) {
         const label = detectedVersion ? `White Lotus ${detectedVersion}` : 'White Lotus';
@@ -308,7 +343,11 @@ function updateTriggerButton() {
 }
 
 function getActivePresetMode() {
-    if (isSuspended) return null;
+    return isSuspended ? null : getDetectedPresetMode();
+}
+
+function getDetectedPresetMode() {
+    if (chrys) return PRESET_MODES.CHRYSANTHEMUM;
     if (isPlumBlossomActive) return PRESET_MODES.PLUM_BLOSSOM;
     if (isWhiteLotusActive) return PRESET_MODES.WHITE_LOTUS;
     return null;
@@ -320,6 +359,18 @@ function setSuspended(next) {
     const value = !!next;
     if (isSuspended === value) return;
     isSuspended = value;
+    if (value) {
+        clearTextPrompts();
+        refreshTrackerOverlays(false);
+        if (isPanelOpen) refreshPanelUI();
+    } else {
+        refreshPresetDetection();
+        if (isWhiteLotusActive) {
+            applyAllSettings(getSettings());
+            refreshTrackerOverlays(true);
+            refreshPayloadDisplay();
+        }
+    }
     log(value
         ? 'Suspended — preset drawer open; runtime takeover paused'
         : 'Resumed — runtime takeover re-enabled');
@@ -328,32 +379,72 @@ function setSuspended(next) {
     updateTriggerButton();
 }
 
-async function togglePresetMode(panel) {
-    if (modeSwitchInProgress) return;
-    const targetMode = panelMode === PRESET_MODES.PLUM_BLOSSOM
-        ? PRESET_MODES.WHITE_LOTUS
-        : PRESET_MODES.PLUM_BLOSSOM;
-    panelMode = targetMode;
-    setSetting('panelMode', panelMode);
-    refreshPanelUI();
+function closeModeMenu(panel) {
+    panel.querySelector('#wl-mode-menu').classList.remove('wl-menu-open');
+    panel.querySelector('#wl-mode-trigger').setAttribute('aria-expanded', 'false');
+}
 
-    // A header click switches through ST's native preset lifecycle when the
-    // companion is installed. If it is absent, the view still toggles so the
-    // user can see its inactive controls without an implicit installation.
-    const availability = getPresetModeAvailability();
-    if (!availability[targetMode] || targetMode === getActivePresetMode()) return;
+function switchPreset(panel, target) {
+    closeModeMenu(panel);
+    if (modeSwitchInProgress || main_api !== 'openai' || isSuspended) return;
+    if (!target.name || target.name === oai_settings.preset_settings_openai) {
+        panelMode = target.mode;
+        setSetting('panelMode', panelMode);
+        refreshPanelUI();
+        return;
+    }
     modeSwitchInProgress = true;
-    panel?.querySelector('#wl-mode-trigger')?.setAttribute('aria-busy', 'true');
     try {
-        selectPresetMode(targetMode);
-        setTimeout(refreshPresetDetection, 0);
+        if (!selectPresetMode(target)) throw new Error('Preset unavailable');
+        // The native OAI_PRESET_CHANGED_AFTER event owns detection and UI refresh.
     } catch (error) {
         logError('Preset mode switch failed:', error);
-        globalThis.toastr?.error('Could not switch presets. Check the console for details.', 'White Lotus / Plum Blossom');
+        toastr.error('Could not switch presets. Select it in Chat Completion and try again.', 'White Lotus');
     } finally {
         modeSwitchInProgress = false;
-        panel?.querySelector('#wl-mode-trigger')?.removeAttribute('aria-busy');
     }
+}
+
+function togglePresetMode(panel) {
+    if (main_api !== 'openai' || isSuspended) return;
+    const menu = panel.querySelector('#wl-mode-menu');
+    if (menu.classList.contains('wl-menu-open')) return closeModeMenu(panel);
+    const fragment = document.createDocumentFragment();
+    let group = '';
+    for (const choice of getPresetChoices()) {
+        if (choice.group && choice.group !== group) {
+            group = choice.group;
+            const heading = document.createElement('div');
+            heading.className = 'wl-mode-heading';
+            heading.textContent = group;
+            fragment.append(heading);
+        }
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'wl-panel-menu-item';
+        button.title = choice.name || 'Show controls and installation options';
+        const label = document.createElement('span');
+        label.textContent = choice.label;
+        const version = document.createElement('small');
+        version.textContent = choice.name ? choice.version || '' : 'View';
+        button.append(label, version);
+        if (choice.group) button.setAttribute('aria-label', [choice.group, choice.label, choice.version].filter(Boolean).join(' '));
+        if (choice.name && choice.name === oai_settings.preset_settings_openai) {
+            button.setAttribute('aria-current', 'true');
+            button.insertAdjacentHTML('beforeend', '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></svg>');
+        }
+        button.addEventListener('click', () => {
+            switchPreset(panel, choice);
+            panel.querySelector('#wl-mode-trigger').focus({ preventScroll: true });
+        });
+        fragment.append(button);
+    }
+    menu.replaceChildren(fragment);
+    menu.classList.add('wl-menu-open');
+    panel.querySelector('#wl-mode-trigger').setAttribute('aria-expanded', 'true');
+    const current = menu.querySelector('[aria-current]') || menu.querySelector('button');
+    current?.focus({ preventScroll: true });
+    current?.scrollIntoView({ block: 'nearest' });
 }
 
 // ============================================================
@@ -361,6 +452,17 @@ async function togglePresetMode(panel) {
 // ============================================================
 
 let installInProgress = false;
+const installers = {
+    [PRESET_MODES.WHITE_LOTUS]: {
+        label: 'White Lotus', state: getInstallState, install: installBundledPreset,
+    },
+    [PRESET_MODES.PLUM_BLOSSOM]: {
+        label: 'Plum Blossom', state: getPlumBlossomInstallState, install: installBundledPlumBlossom,
+    },
+    [PRESET_MODES.CHRYSANTHEMUM]: {
+        label: 'Chrysanthemum', state: getChrysanthemumInstallState, install: installBundledChrysanthemum,
+    },
+};
 
 /**
  * Update the panel-header installer button label/visibility from install state.
@@ -368,9 +470,13 @@ let installInProgress = false;
  *   - update available   → "Update preset"
  *   - up to date         → hidden (nothing to do)
  */
-function updateInstallerButton() {
+function updateInstallerButton(integrity = null) {
     const btn = document.getElementById('wl-installer-btn');
     if (!btn) return;
+    if (main_api !== 'openai' || isSuspended) {
+        btn.classList.add('wl-hidden');
+        return;
+    }
 
     if (installInProgress) {
         btn.textContent = 'Installing…';
@@ -382,14 +488,14 @@ function updateInstallerButton() {
 
     // The button belongs to the mode being viewed, even when the other preset
     // (or an unrelated preset) is currently active in SillyTavern.
-    const isPlum = panelMode === PRESET_MODES.PLUM_BLOSSOM;
-    const { status } = isPlum ? getPlumBlossomInstallState() : getInstallState();
-    const presetLabel = isPlum ? 'Plum Blossom' : 'White Lotus';
-    const bundledVersion = isPlum ? BUNDLED_PB_VERSION : BUNDLED_VERSION;
+    const installer = installers[panelMode];
+    const { status, bundledVersion } = integrity || installer.state();
+    const presetLabel = installer.label;
     btn.dataset.presetMode = panelMode;
 
     if (status === 'not_installed') {
-        btn.textContent = 'Install Preset';
+        btn.textContent = panelMode === PRESET_MODES.CHRYSANTHEMUM && chrys
+            ? 'Install ' + bundledVersion : 'Install Preset';
         btn.title = `Install the bundled ${presetLabel} preset (v${bundledVersion}).`;
         btn.dataset.mode = 'install';
         btn.classList.remove('wl-hidden');
@@ -411,24 +517,21 @@ function updateInstallerButton() {
 
 /** Run an install/update from the panel button. */
 async function handleInstallerClick() {
-    if (installInProgress) return;
-    const btn = document.getElementById('wl-installer-btn');
-    const targetMode = btn?.dataset.presetMode || panelMode;
-    const isPlum = targetMode === PRESET_MODES.PLUM_BLOSSOM;
+    if (installInProgress || isSuspended || main_api !== 'openai') return;
+    const installer = installers[panelMode];
+    if (!installer) return;
     installInProgress = true;
     updateInstallerButton();
 
     try {
-        const result = isPlum
-            ? await installBundledPlumBlossom({ selectAfterInstall: true })
-            : await installBundledPreset({ selectAfterInstall: true });
-        const presetLabel = isPlum ? 'Plum Blossom' : 'White Lotus';
+        const result = await installer.install({ selectAfterInstall: true });
+        const presetLabel = installer.label;
         globalThis.toastr?.success(`${presetLabel} preset ${result.version} installed.`, presetLabel);
         // Re-detect against the freshly installed/selected preset.
         refreshPresetDetection();
     } catch (err) {
         logError('Preset install/update failed:', err);
-        globalThis.toastr?.error('Preset install failed. Check the console for details.', isPlum ? 'Plum Blossom' : 'White Lotus');
+        globalThis.toastr?.error('Preset install failed. Check the console for details.', installer.label);
     } finally {
         installInProgress = false;
         updateInstallerButton();
@@ -456,7 +559,10 @@ function togglePanel() {
     const btn = document.getElementById('wl-trigger-btn');
     if (panel) {
         panel.classList.toggle('wl-panel-open', isPanelOpen);
-        if (isPanelOpen) refreshPanelUI();
+        if (isPanelOpen) {
+            if (lastTextMode !== isTextCompletion()) refreshPresetDetection();
+            else refreshPanelUI();
+        }
     }
     if (btn) btn.classList.toggle('wl-btn-hidden', isPanelOpen);
 }
@@ -467,6 +573,7 @@ function closePanel() {
     const panel = document.getElementById('wl-panel');
     const btn = document.getElementById('wl-trigger-btn');
     if (panel) {
+        closeModeMenu(panel);
         panel.classList.remove('wl-panel-open');
         const pinBtn = panel.querySelector('#wl-panel-pin');
         if (pinBtn) pinBtn.classList.remove('wl-pinned');
@@ -527,6 +634,9 @@ function buildSectionHTML(section) {
             const group = EXCLUSIVE_GROUPS[groupKey];
             if (!group) continue;
             rows += buildSelectRow(groupKey, group.label, getGroupOptions(groupKey));
+            if (groupKey === 'narratorType') {
+                rows += '<div class="wl-setting-hint" id="wl-narrator-hint"></div>';
+            }
         }
     }
 
@@ -534,6 +644,7 @@ function buildSectionHTML(section) {
     if (section.category) {
         const toggles = getTogglesByCategory(section.category);
         for (const toggle of toggles) {
+            if (toggle.key === 'mainUserAutonomy') continue;
             rows += buildToggleRow(toggle.key, toggle.label, toggle.icon);
             if (toggle.hint) {
                 rows += `<div class="wl-setting-hint">${toggle.hint}</div>`;
@@ -607,10 +718,12 @@ function buildPanelHTML() {
     return `
         <div class="wl-panel-header">
             <div class="wl-panel-title-group">
-                <button class="wl-panel-mode-trigger" id="wl-mode-trigger" type="button" title="Switch between White Lotus and Plum Blossom">
+                <button class="wl-panel-mode-trigger" id="wl-mode-trigger" type="button" aria-controls="wl-mode-menu" aria-expanded="false" title="Choose a Chat Completion preset">
+                    ${flowerIcon('wl-mode-flower', getDetectedPresetMode() || PRESET_MODES.WHITE_LOTUS)}
                     <span class="wl-panel-title">White Lotus</span>
-                    <i class="fa-solid fa-repeat" aria-hidden="true"></i>
+                    <svg class="wl-mode-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
                 </button>
+                <div class="wl-panel-menu" id="wl-mode-menu" role="group" aria-label="Chat Completion presets"></div>
                 <button class="wl-installer-btn wl-hidden" id="wl-installer-btn" type="button" title="Install or update the bundled White Lotus preset"></button>
             </div>
             <div class="wl-panel-header-actions">
@@ -629,6 +742,13 @@ function buildPanelHTML() {
                 <span class="wl-status-dot"></span>
                 <span class="wl-status-text">Detecting preset...</span>
             </div>
+            <div class="wl-control-row wl-hidden" id="wl-text-row">
+                <label class="wl-label" for="wl-text-enabled">Use White Lotus for Text Completion</label>
+                <label class="wl-toggle">
+                    <input type="checkbox" id="wl-text-enabled" aria-label="Use White Lotus for Text Completion">
+                    <span class="wl-toggle-slider"></span>
+                </label>
+            </div>
 
             <div id="wl-mode-controls">
                 ${buildWhiteLotusChooseBanner()}
@@ -637,6 +757,10 @@ function buildPanelHTML() {
 
             <div id="pb-mode-controls" class="wl-hidden">
                 ${buildPlumBlossomControlsHTML(buildSamplerDropdownHTML('pb-sampler-preset'))}
+            </div>
+
+            <div id="ch-mode-controls" class="wl-hidden">
+                ${buildChrysControls(buildSamplerDropdownHTML('ch-sampler-preset'))}
             </div>
 
             </div><!-- end wl-view-controls -->
@@ -651,7 +775,7 @@ function buildPanelHTML() {
                     <div class="wl-section-header">Tracker Generation</div>
                     <div class="wl-section-body">
                         ${buildToggleRow('useSeparateGen', 'Use separate generation')}
-                        <div class="wl-setting-hint">When on, trackers run as a separate AI call after each response instead of inline in the main generation.</div>
+                        <div class="wl-setting-hint">Move tracker instructions out of the story prompt and choose when to run them. Run Trackers always makes a separate request.</div>
 
                         <div class="wl-sep-gen-options" id="wl-sep-gen-options">
                             ${buildSelectRow('utilityAutoRun', 'Auto-run', {
@@ -739,7 +863,7 @@ function buildPanelHTML() {
                 </div>
 
                 <!-- About -->
-                <div class="wl-about-text">White Lotus / Plum Blossom Extension v0.5.6 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION}</div>
+                <div class="wl-about-text">White Lotus Extension v0.7.3 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
 
             </div><!-- end wl-view-settings -->
 
@@ -799,6 +923,7 @@ function getAffectedPromptIds(key) {
  * Updates the toggle icon and disabled class to match the actual prompt order state.
  */
 function syncPromptManagerDOM(identifiers) {
+    if (isTextCompletion()) return;
     const order = getActivePromptOrder();
 
     for (const id of identifiers) {
@@ -829,6 +954,7 @@ function syncPromptManagerDOM(identifiers) {
 // ============================================================
 
 function applySettingToPreset(key, value) {
+    if (isSuspended) return;
     if (key === 'plumBlossomSeparateAnalysis') {
         if (!isPlumBlossomActive) return;
         setPromptEnabled(PB_ANALYZE_SCENE_PROMPT_ID, !value);
@@ -953,6 +1079,7 @@ function renderCustomTrackerList() {
                 const s = getSettings();
                 const val = input.type === 'checkbox' ? input.checked : input.value;
                 s.customTrackers[idx][field] = val;
+                if (isWhiteLotusActive && !isSuspended && field === 'enabled') refreshTrackerOverlays(true);
                 saveSettingsDebounced();
 
                 // Update collapsed card display
@@ -975,6 +1102,7 @@ function renderCustomTrackerList() {
                 }
                 saveSettingsDebounced();
                 renderCustomTrackerList();
+                if (isWhiteLotusActive && !isSuspended) refreshTrackerOverlays(true);
             });
         });
     });
@@ -994,7 +1122,27 @@ function escHtml(s) {
 // Panel Event Wiring
 // ============================================================
 
+function syncWhiteLotusControls(panel, settings) {
+    panel.querySelector('#wl-narrator-hint').textContent = settings.narratorType === 'storyteller'
+        ? 'Storyteller can write for your persona.'
+        : 'You control your persona’s actions, thoughts and dialogue.';
+    const hyper = panel.querySelector('input[data-key="toolHyperMode"]');
+    hyper.disabled = !isWhiteLotusActive || isSuspended || !settings.toolBrainstorm;
+    hyper.checked = !!settings.toolBrainstorm && !!settings.toolHyperMode;
+    hyper.closest('.wl-control-row').title = settings.toolBrainstorm ? '' : 'Enable Brainstorm to use Hyper-Mode.';
+    for (const key of ['stMainPrompt', 'stEnhanceDefinitions', 'stAuxiliaryPrompt', 'stJailbreak']) {
+        panel.querySelector('input[data-key="' + key + '"]').closest('.wl-control-row')
+            .classList.toggle('wl-hidden', isTextCompletion());
+    }
+}
+
 function wirePanelEvents(panel) {
+    panel.querySelector('#wl-text-enabled').addEventListener('change', (event) => {
+        if (!isTextCompletion()) return;
+        setSetting('textCompletionEnabled', event.target.checked);
+        if (!event.target.checked) clearTextPrompts();
+        refreshPresetDetection();
+    });
     // Close button
     panel.querySelector('#wl-panel-close')?.addEventListener('click', closePanel);
 
@@ -1004,6 +1152,35 @@ function wirePanelEvents(panel) {
 
     const modeTrigger = panel.querySelector('#wl-mode-trigger');
     modeTrigger?.addEventListener('click', () => togglePresetMode(panel));
+    const menu = panel.querySelector('#wl-mode-menu');
+    menu.addEventListener('keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const items = [...menu.querySelectorAll('button')];
+        const offset = event.key === 'ArrowDown' ? 1 : -1;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+            : (items.indexOf(event.target) + offset + items.length) % items.length;
+        items[next]?.focus();
+    });
+
+    panel.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && panel.querySelector('#wl-mode-menu').classList.contains('wl-menu-open')) {
+            closeModeMenu(panel);
+            modeTrigger.focus();
+        }
+    });
+    panel.querySelector('#ch-mode-controls').addEventListener('change', event => {
+        if (getActivePresetMode() !== PRESET_MODES.CHRYSANTHEMUM || main_api !== 'openai') return;
+        const input = event.target;
+        if (!input.matches('#ch-length, [data-ch-toggle]')) return;
+        chrys = detectChrysanthemum(oai_settings, getActivePromptOrder(), oai_settings.preset_settings_openai);
+        const ids = changeChrysOption(input, chrys);
+        if (!ids.length) return;
+        saveSettingsDebounced();
+        syncPromptManagerDOM(ids);
+        refreshChrysControls(event.currentTarget, chrys, false);
+        refreshPayloadDisplay();
+    });
 
     // Collapsible section headers
     panel.querySelectorAll('.wl-section.wl-collapsible .wl-section-header').forEach(header => {
@@ -1043,8 +1220,10 @@ function wirePanelEvents(panel) {
 
     // Click outside to close (unless pinned)
     document.addEventListener('click', (e) => {
-        if (!isPanelOpen || isPanelPinned) return;
+        if (!isPanelOpen) return;
         const panel = document.getElementById('wl-panel');
+        if (panel && !e.target.closest?.('#wl-mode-trigger, #wl-mode-menu')) closeModeMenu(panel);
+        if (isPanelPinned) return;
         const btn = document.getElementById('wl-trigger-btn');
         if (panel && !panel.contains(e.target) && btn && !btn.contains(e.target)) {
             closePanel();
@@ -1053,6 +1232,7 @@ function wirePanelEvents(panel) {
 
     // Select changes — generic handler
     panel.querySelectorAll('.wl-select').forEach(select => {
+        if (select.matches('[data-sampler-preset]')) return;
         select.addEventListener('change', (e) => {
             const key = e.target.dataset.key;
             if (!key) return;
@@ -1061,17 +1241,9 @@ function wirePanelEvents(panel) {
             applySettingToPreset(key, value);
             syncPromptManagerDOM(getAffectedPromptIds(key));
 
-            // Sync linked toggles — update settings and panel checkboxes
-            if (key in EXCLUSIVE_GROUPS) {
-                const group = EXCLUSIVE_GROUPS[key];
-                if (group.linkedToggles) {
-                    for (const [toggleKey, enableValues] of Object.entries(group.linkedToggles)) {
-                        const shouldEnable = enableValues.includes(value);
-                        setSetting(toggleKey, shouldEnable);
-                        const cb = panel.querySelector(`.wl-toggle input[data-key="${toggleKey}"]`);
-                        if (cb) cb.checked = shouldEnable;
-                    }
-                }
+            if (key === 'narratorType') {
+                setSetting('mainUserAutonomy', EXCLUSIVE_GROUPS.narratorType.linkedToggles.mainUserAutonomy.includes(value));
+                syncWhiteLotusControls(panel, getSettings());
             }
 
             refreshPayloadDisplay();
@@ -1079,7 +1251,7 @@ function wirePanelEvents(panel) {
         });
     });
 
-    // Sampler preset dropdown — applies sampler values to oai_settings + sliders
+    // Samplers belong to the active API.
     panel.querySelectorAll('[data-sampler-preset]').forEach(sampler => {
         sampler.addEventListener('change', (e) => {
             const presetKey = e.target.value;
@@ -1087,7 +1259,7 @@ function wirePanelEvents(panel) {
 
             const applied = applySamplerPreset(presetKey);
             if (applied) {
-                setSetting('samplerPreset', presetKey);
+                setSetting(isTextCompletion() ? 'textSamplerPreset' : 'samplerPreset', presetKey);
                 panel.querySelectorAll('[data-sampler-preset]').forEach(other => {
                     other.value = presetKey;
                 });
@@ -1104,6 +1276,16 @@ function wirePanelEvents(panel) {
             const value = e.target.checked;
             setSetting(key, value);
 
+            if (key === 'toolBrainstorm') {
+                const settings = getSettings();
+                applySettingToPreset('toolHyperMode', settings.toolHyperMode && value);
+                syncPromptManagerDOM(getAffectedPromptIds('toolHyperMode'));
+                syncWhiteLotusControls(panel, settings);
+            }
+            if (key in TRACKERS || key === 'useSeparateGen') {
+                cancelUtilitiesGen();
+                refreshTrackerOverlays(isWhiteLotusActive && !isSuspended);
+            }
             // All remaining toggles are registry-managed modules
             applySettingToPreset(key, value);
             syncPromptManagerDOM(getAffectedPromptIds(key));
@@ -1117,8 +1299,8 @@ function wirePanelEvents(panel) {
     const runTrackersBtn = panel.querySelector('#wl-run-trackers');
     if (runTrackersBtn) {
         runTrackersBtn.addEventListener('click', async () => {
-            if (!isWhiteLotusActive) {
-                toastr.warning('White Lotus preset not detected.');
+            if (!isWhiteLotusActive || isSuspended || isUtilitiesGenRunning()) {
+                toastr.warning('Tracker generation is currently unavailable.');
                 return;
             }
             if (!hasActiveTrackers()) {
@@ -1137,7 +1319,7 @@ function wirePanelEvents(panel) {
                 logError('Manual tracker gen failed:', err);
                 toastr.error('Tracker generation failed.');
             } finally {
-                runTrackersBtn.disabled = false;
+                runTrackersBtn.disabled = !isWhiteLotusActive || isSuspended || isUtilitiesGenRunning();
                 runTrackersBtn.textContent = 'Run Trackers';
             }
         });
@@ -1192,6 +1374,7 @@ function wirePanelEvents(panel) {
             if (opts) opts.style.display = sepGenToggle.checked ? '' : 'none';
 
             // Re-apply all tracker toggles with the new mode
+            if (!isWhiteLotusActive || isSuspended) return;
             const s = getSettings();
             for (const key of TRACKER_KEYS) {
                 applyTrackerToggle(key, !!s[key]);
@@ -1213,7 +1396,7 @@ function wirePanelEvents(panel) {
             if (opts) opts.style.display = plumSepGenToggle.checked ? '' : 'none';
             const runAnalysisBtn = panel.querySelector('#pb-run-analysis');
             if (runAnalysisBtn) {
-                runAnalysisBtn.disabled = !isPlumBlossomActive || !isPlumSeparateAnalysisEnabled();
+                runAnalysisBtn.disabled = isSuspended || !isPlumBlossomActive || !isPlumSeparateAnalysisEnabled();
             }
         };
         plumSepGenToggle.addEventListener('change', updatePlumSepGenVisibility);
@@ -1273,13 +1456,26 @@ function refreshPanelUI() {
     const settings = getSettings();
 
     const viewingPlum = panelMode === PRESET_MODES.PLUM_BLOSSOM;
-    const viewedPresetActive = viewingPlum ? isPlumBlossomActive : isWhiteLotusActive;
-    const integrity = viewingPlum ? getPlumBlossomInstallState() : getInstallState();
+    const viewingChrys = panelMode === PRESET_MODES.CHRYSANTHEMUM;
+    const viewingLotus = panelMode === PRESET_MODES.WHITE_LOTUS;
+    const viewedPresetActive = viewingChrys ? !!chrys : viewingPlum ? isPlumBlossomActive : isWhiteLotusActive;
+    const label = viewingChrys ? 'Chrysanthemum' : viewingPlum ? 'Plum Blossom' : 'White Lotus';
+    closeModeMenu(panel);
+    const textMode = isTextCompletion();
+    const integrity = textMode ? null : installers[panelMode].state();
+    panel.querySelector('#wl-text-row').classList.toggle('wl-hidden', !textMode);
+    const textToggle = panel.querySelector('#wl-text-enabled');
+    textToggle.checked = !!settings.textCompletionEnabled;
+    textToggle.disabled = loadingTextPreset;
     const integrityStatus = panel.querySelector('#wl-integrity-status');
     const integrityDetail = panel.querySelector('#wl-integrity-detail');
-    if (integrityStatus && integrityDetail) {
+    if (textMode && integrityStatus && integrityDetail) {
+        integrityStatus.textContent = 'Bundled ' + BUNDLED_VERSION;
+        integrityDetail.textContent = 'Text Completion uses the included White Lotus preset with your context and instruct templates.';
+    } else if (integrityStatus && integrityDetail) {
         const labels = {
             not_installed: 'Not installed',
+            name_conflict: 'Preset name in use',
             update_available: 'Update available',
             repair_available: 'Repair available',
             newer_than_bundled: 'Newer than bundled',
@@ -1287,15 +1483,23 @@ function refreshPanelUI() {
         };
         integrityStatus.textContent = labels[integrity.status] || 'Unknown';
         const installed = integrity.installedVersion ? `Installed ${integrity.installedVersion}. ` : '';
-        integrityDetail.textContent = `${installed}Bundled ${integrity.bundledVersion}. Version identity and required prompt blocks are checked separately.`;
+        integrityDetail.textContent = integrity.status === 'name_conflict'
+            ? 'A different preset already uses the bundled name. Rename it in Chat Completion to install Chrysanthemum.'
+            : viewingChrys && integrity.status === 'not_installed'
+                ? installed + 'Install Chrysanthemum ' + BUNDLED_CHRYS_VERSION + ' alongside existing versions.'
+                : `${installed}Bundled ${integrity.bundledVersion}. Version identity and required prompt blocks are checked separately.`;
     }
 
     const title = panel.querySelector('.wl-panel-title');
-    if (title) title.textContent = viewingPlum ? 'Plum Blossom' : 'White Lotus';
+    const active = viewingChrys && chrys ? chrysMenuLabel(oai_settings.preset_settings_openai, chrys.version) : null;
+    const displayName = active?.group === 'Verse' ? 'Verse · ' + active.label : active?.label || label;
+    if (title) title.textContent = displayName;
     const modeTrigger = panel.querySelector('#wl-mode-trigger');
     if (modeTrigger) {
-        modeTrigger.title = viewingPlum ? 'Switch to White Lotus' : 'Switch to Plum Blossom';
-        modeTrigger.setAttribute('aria-label', modeTrigger.title);
+        modeTrigger.disabled = main_api !== 'openai' || isSuspended;
+        modeTrigger.querySelector('.wl-mode-caret').classList.toggle('wl-hidden', modeTrigger.disabled);
+        modeTrigger.title = textMode ? 'Other presets require Chat Completion' : 'Switch Chat Completion preset';
+        modeTrigger.setAttribute('aria-label', displayName + ' · ' + modeTrigger.title);
     }
 
     // Status indicator
@@ -1303,22 +1507,36 @@ function refreshPanelUI() {
     const statusText = panel.querySelector('.wl-status-text');
     if (statusDot && statusText) {
         statusDot.classList.toggle('wl-status-active', viewedPresetActive);
-        if (viewingPlum && isPlumBlossomActive) {
+        if (isSuspended && viewedPresetActive) {
+            statusDot.classList.remove('wl-status-active');
+            statusText.textContent = 'Paused while the preset drawer is open';
+        } else if (textMode) {
+            statusText.textContent = loadingTextPreset ? 'Loading White Lotus…'
+                : isWhiteLotusActive ? 'White Lotus ' + detectedVersion + ' · Text Completion active · Bundled' : 'Text Completion · White Lotus off';
+        } else if (viewingChrys && !chrys && integrity.status === 'not_installed') {
+            statusText.textContent = 'Chrysanthemum ' + BUNDLED_CHRYS_VERSION + ' available';
+        } else if (viewingChrys && chrys) {
+            statusText.textContent = [displayName, chrys.version, 'Active · Installed'].filter(Boolean).join(' ');
+        } else if (viewingPlum && isPlumBlossomActive) {
             statusText.textContent = `Plum Blossom${detectedPlumVersion ? ` ${detectedPlumVersion}` : ''} Active`;
         } else if (!viewingPlum && isWhiteLotusActive) {
             const label = detectedVersion ? `White Lotus ${detectedVersion}` : 'White Lotus';
             const tag = detectedVariant ? ` [${detectedVariant}]` : '';
-            statusText.textContent = `${label}${tag} Active`;
+            statusText.textContent = `${label}${tag} Active · Installed`;
         } else {
-            statusText.textContent = `${viewingPlum ? 'Plum Blossom' : 'White Lotus'} Preset Not Active`;
+            statusText.textContent = label + ' Preset Not Active';
         }
     }
 
-    panel.querySelector('#wl-mode-controls')?.classList.toggle('wl-hidden', viewingPlum);
+    panel.querySelector('#wl-mode-controls')?.classList.toggle('wl-hidden', !viewingLotus);
     panel.querySelector('#pb-mode-controls')?.classList.toggle('wl-hidden', !viewingPlum);
-    panel.querySelector('#wl-settings-tracker-gen')?.classList.toggle('wl-hidden', viewingPlum);
+    panel.querySelector('#wl-settings-tracker-gen')?.classList.toggle('wl-hidden', !viewingLotus);
     panel.querySelector('#pb-settings-analysis-gen')?.classList.toggle('wl-hidden', !viewingPlum);
-    panel.querySelector('#wl-settings-custom-trackers')?.classList.toggle('wl-hidden', viewingPlum);
+    panel.querySelector('#wl-settings-custom-trackers')?.classList.toggle('wl-hidden', !viewingLotus);
+    const chrysControls = panel.querySelector('#ch-mode-controls');
+    chrysControls.classList.toggle('wl-hidden', !viewingChrys);
+    if (viewingChrys) refreshChrysControls(chrysControls, chrys, isSuspended);
+    panel.querySelector('[data-section="gen-params"]').classList.toggle('wl-hidden', viewingChrys);
     panel.classList.toggle('wl-mode-plum', viewingPlum);
     if (viewingPlum) refreshPlumBlossomControls(panel.querySelector('#pb-mode-controls'));
 
@@ -1327,21 +1545,21 @@ function refreshPanelUI() {
     const whiteLotusControls = panel.querySelector('#wl-mode-controls');
     whiteLotusControls?.querySelectorAll('.wl-select, .wl-toggle input, .wl-btn').forEach(el => {
         if (el.matches('[data-sampler-preset]')) return;
-        el.disabled = !isWhiteLotusActive;
+        el.disabled = !isWhiteLotusActive || isSuspended || (el.id === 'wl-run-trackers' && isUtilitiesGenRunning());
     });
     const pbControls = panel.querySelector('#pb-mode-controls');
     pbControls?.querySelectorAll('.wl-select, .wl-toggle input, .wl-btn').forEach(el => {
         if (el.matches('[data-sampler-preset]')) return;
-        el.disabled = !isPlumBlossomActive;
+        el.disabled = !isPlumBlossomActive || isSuspended;
     });
 
     panel.querySelectorAll('#wl-view-settings .wl-select, #wl-view-settings .wl-toggle input, #wl-view-settings .wl-input-number, #wl-view-settings .wl-btn').forEach(el => {
-        el.disabled = !viewedPresetActive;
+        el.disabled = !viewedPresetActive || isSuspended;
     });
 
     // Sync select values
     panel.querySelectorAll('.wl-select').forEach(select => {
-        const key = select.dataset.key;
+        const key = textMode && select.matches('[data-sampler-preset]') ? 'textSamplerPreset' : select.dataset.key;
         if (!key) return;
         select.value = settings[key] ?? '';
     });
@@ -1354,7 +1572,7 @@ function refreshPanelUI() {
 
     const runAnalysisBtn = panel.querySelector('#pb-run-analysis');
     if (runAnalysisBtn) {
-        runAnalysisBtn.disabled = !isPlumBlossomActive || !isPlumSeparateAnalysisEnabled();
+        runAnalysisBtn.disabled = isSuspended || !isPlumBlossomActive || !isPlumSeparateAnalysisEnabled();
     }
     updatePlumDebugButton(panel, isPlumBlossomActive);
 
@@ -1362,8 +1580,10 @@ function refreshPanelUI() {
     if (profileHint) {
         profileHint.textContent = viewingPlum
             ? 'Use a saved Connection Profile for separate scene analysis. If selected, PB will not silently fall back to the narrative model.'
-            : 'Use a saved Connection Profile for separate tracker generation. Current model uses the active chat connection.';
+            : 'Manual and automatic trackers use this connection. A failed profile will stop the request.';
     }
+
+    syncWhiteLotusControls(panel, settings);
 
     // Sync number inputs
     panel.querySelectorAll('.wl-input-number').forEach(input => {
@@ -1386,9 +1606,9 @@ function refreshPanelUI() {
     const plumNRow = panel.querySelector('#pb-autorun-n-row');
     if (plumNRow) plumNRow.style.display = settings.plumBlossomAnalysisAutoRun === 'every_n' ? '' : 'none';
 
-    renderCustomTrackerList();
-    renderPayloadCounter(panelMode, viewedPresetActive);
-    updateInstallerButton();
+    if (viewingLotus) renderCustomTrackerList();
+    renderPayloadCounter(panelMode, viewedPresetActive && !isSuspended);
+    updateInstallerButton(integrity);
 }
 
 // ============================================================
@@ -1396,6 +1616,8 @@ function refreshPanelUI() {
 // ============================================================
 
 function getActiveSettings() {
+    if (lastTextMode !== isTextCompletion()) refreshPresetDetection();
+    if (main_api !== 'openai' || isSuspended) return null; // Text prompts are applied in their own generation hook.
     // Lightweight guard — re-check signatures at generation time in case the
     // active preset changed without OAI_PRESET_CHANGED_AFTER firing.
     if (isWhiteLotusActive) {
@@ -1406,7 +1628,6 @@ function getActiveSettings() {
         }
     }
 
-    if (isSuspended) return null;
     if (!isWhiteLotusActive) return null;
     return getSettings();
 }
@@ -1458,18 +1679,19 @@ jQuery(async () => {
     log('Initializing...');
 
     const initialSettings = ensureSettings();
-    panelMode = initialSettings.panelMode === PRESET_MODES.PLUM_BLOSSOM
-        ? PRESET_MODES.PLUM_BLOSSOM
+    panelMode = Object.values(PRESET_MODES).includes(initialSettings.panelMode)
+        ? initialSettings.panelMode
         : PRESET_MODES.WHITE_LOTUS;
 
     createTriggerButton();
     createPanel();
-    initPromptControlOwnership(getActivePresetMode);
+    initPromptControlOwnership(() => isTextCompletion() ? null : getActivePresetMode());
 
     refreshPresetDetection();
 
     initGenerationHooks(getActiveSettings);
     initUtilitiesGen(() => isWhiteLotusActive && !isSuspended);
+    initTextCompletion(enableTextPreset);
     initPlumAnalysis(() => isPlumBlossomActive && !isSuspended);
     initPlumDebugInspector(() => isPlumBlossomActive);
 
@@ -1486,6 +1708,14 @@ jQuery(async () => {
 
     if (event_types.OAI_PRESET_CHANGED_AFTER) {
         eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
+            refreshPresetDetection();
+        });
+    }
+
+    for (const event of [event_types.MAIN_API_CHANGED, event_types.CONNECTION_PROFILE_LOADED, event_types.CUSTOM_CONNECTION_CHANGED]) {
+        if (event) eventSource.on(event, () => {
+            cancelUtilitiesGen();
+            clearTextPrompts();
             refreshPresetDetection();
         });
     }

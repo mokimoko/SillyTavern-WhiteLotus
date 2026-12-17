@@ -7,8 +7,9 @@
 // tracker toggle, variable setter) and the generation lifecycle hooks.
 
 import { eventSource, event_types, saveSettingsDebounced } from '../../../../../script.js';
-import { oai_settings } from '../../../../openai.js';
+import { oai_settings, promptManager } from '../../../../openai.js';
 import { getSetting } from './settings.js';
+import { getTextPreset, isTextCompletion } from './textPreset.js';
 import {
     TOGGLES, EXCLUSIVE_GROUPS, TRACKERS, INFRA,
     TOGGLE_KEYS, TRACKER_KEYS, GROUP_KEYS,
@@ -22,9 +23,13 @@ const { log, logWarn } = createLogger('Bridge');
 // ============================================================
 
 /**
- * Get the active prompt order array (picks the one with most entries).
+ * Use the host’s active order, with a fallback for early initialization.
  */
 export function getActivePromptOrder() {
+    if (isTextCompletion()) return getTextPreset()?.order ?? [];
+    const active = promptManager?.activeCharacter;
+    const selected = active && promptManager.getPromptOrderForCharacter?.(active);
+    if (Array.isArray(selected) && selected.length) return selected;
     if (!oai_settings.prompt_order) return [];
 
     let best = null;
@@ -36,10 +41,14 @@ export function getActivePromptOrder() {
     return best?.order ?? [];
 }
 
+// Only used for one synchronous reconciliation. Never cache across presets.
+let applyingOrder = null;
+
 /**
  * Find a prompt entry in the prompt order by identifier.
  */
 function findOrderEntry(identifier) {
+    if (applyingOrder) return applyingOrder.get(identifier);
     const order = getActivePromptOrder();
     return order.find(e => e.identifier === identifier);
 }
@@ -48,6 +57,7 @@ function findOrderEntry(identifier) {
  * Find a prompt definition in oai_settings.prompts by identifier.
  */
 export function findPrompt(identifier) {
+    if (isTextCompletion()) return getTextPreset()?.prompts.get(identifier);
     return oai_settings.prompts?.find(p => p.identifier === identifier);
 }
 
@@ -190,19 +200,19 @@ function syncTrackerFormatRules() {
  * @param {object} settings - Current extension settings (or per-character merged)
  */
 export function applyAllSettings(settings) {
-    // --- Simple toggles (tweaks, fixes, tools) ---
-    for (const key of TOGGLE_KEYS) {
-        applyToggle(key, !!settings[key]);
-    }
-
-    // --- Tracker toggles ---
-    for (const key of TRACKER_KEYS) {
-        applyTrackerToggle(key, !!settings[key]);
-    }
-
-    // --- Exclusive groups ---
-    for (const key of GROUP_KEYS) {
-        applyExclusiveGroup(key, settings[key]);
+    applyingOrder = new Map(getActivePromptOrder().map(entry => [entry.identifier, entry]));
+    try {
+        for (const key of TOGGLE_KEYS) {
+            if (key === 'mainUserAutonomy') continue;
+            applyToggle(key, !!settings[key] && (key !== 'toolHyperMode' || !!settings.toolBrainstorm));
+        }
+        for (const key of TRACKER_KEYS) {
+            setPromptEnabled(TRACKERS[key].promptId, !!settings[key] && !settings.useSeparateGen);
+        }
+        syncTrackerFormatRules();
+        for (const key of GROUP_KEYS) applyExclusiveGroup(key, settings[key]);
+    } finally {
+        applyingOrder = null;
     }
 
     log('Applied all settings to preset');

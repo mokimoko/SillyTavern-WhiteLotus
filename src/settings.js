@@ -26,6 +26,8 @@ const INFRA_DEFAULTS = {
 
     // --- Sampler ---
     samplerPreset: '',       // key from SAMPLER_PRESETS (empty = none selected)
+    textSamplerPreset: '',
+    textCompletionEnabled: false,
 
     // --- Panel ---
     // The selected companion view persists when an unrelated ST preset is active.
@@ -74,7 +76,7 @@ export function ensureSettings() {
     }
     const s = extension_settings[MODULE_NAME];
 
-    for (const [key, defaultVal] of Object.entries(DEFAULT_SETTINGS)) {
+    for (const [key, defaultVal] of DEFAULT_ENTRIES) {
         if (!(key in s)) {
             s[key] = typeof defaultVal === 'object' && defaultVal !== null
                 ? JSON.parse(JSON.stringify(defaultVal))
@@ -82,21 +84,24 @@ export function ensureSettings() {
         }
     }
 
+    initializedSettings = s;
     return s;
 }
 
-/**
- * Get the full settings object (with defaults ensured).
- */
+// Reapply defaults only when ST replaces the settings object.
+const DEFAULT_ENTRIES = Object.entries(DEFAULT_SETTINGS);
+let initializedSettings = null;
+
 export function getSettings() {
-    return ensureSettings();
+    const current = extension_settings[MODULE_NAME];
+    return current && current === initializedSettings ? current : ensureSettings();
 }
 
 /**
  * Get a single setting value.
  */
 export function getSetting(key) {
-    const s = ensureSettings();
+    const s = getSettings();
     return s[key];
 }
 
@@ -104,7 +109,7 @@ export function getSetting(key) {
  * Set a single setting value and persist.
  */
 export function setSetting(key, value) {
-    const s = ensureSettings();
+    const s = getSettings();
     s[key] = value;
     saveSettingsDebounced();
 }
