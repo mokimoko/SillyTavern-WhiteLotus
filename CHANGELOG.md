@@ -4,7 +4,9 @@ Earlier releases were not recorded here.
 
 ## Unreleased
 
-- Updated White Lotus Status Board and Relationship Tracker prompts to exclude the player by name while keeping other characters' attitudes toward the player.
+## 0.7.5 — 2026-12-17
+
+- Updated the bundled White Lotus preset to 4.3.2. The Status Board and Relationship Tracker prompts now exclude the player by name while keeping other characters' attitudes toward the player.
 
 ## 0.7.4 — 2026-12-17
 

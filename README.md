@@ -8,7 +8,7 @@
 
 A SillyTavern companion for *White Lotus*, *Plum Blossom* and *Chrysanthemum*.
 
-`Bundled presets: White Lotus [4.3.1] · Plum Blossom [1.1.0] · Chrysanthemum [3.0.0]`
+`Bundled presets: White Lotus [4.3.2] · Plum Blossom [1.1.0] · Chrysanthemum [3.0.0]`
 
 All three presets work standalone. The extension puts their controls in a sidebar.
 

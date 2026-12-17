@@ -895,7 +895,7 @@ function buildPanelHTML() {
                 </div>
 
                 <!-- About -->
-                <div class="wl-about-text">White Lotus Extension v0.7.4 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
+                <div class="wl-about-text">White Lotus Extension v0.7.5 · WL ${BUNDLED_VERSION} · PB ${BUNDLED_PB_VERSION} · Chrysanthemum ${BUNDLED_CHRYS_VERSION}</div>
 
             </div><!-- end wl-view-settings -->
 
