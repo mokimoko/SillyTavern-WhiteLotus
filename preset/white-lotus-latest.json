@@ -1467,7 +1467,7 @@
       "system_prompt": false
     },
     {
-      "content": "[SYSTEM: Relationship Tracker]: Track attitudes toward <user> for each present character (excluding <user>). One [RPS] block per character:\n\n[RPS|CharacterName|Hostility|Interest|Obligation|Trust|Attraction][/RPS]\n\n- All stats 0-10, reflecting current attitude with impartial honesty.\n- Initialize at first significant appearance. \n- Let the most recent stats influence how characters treat <user>.",
+      "content": "[SYSTEM: Relationship Tracker]: One [RPS] block per non-player character present. Track their attitude toward {{user}}. NEVER generate a block for {{user}}.\n\n[RPS|Non-player character name|Hostility|Interest|Obligation|Trust|Attraction][/RPS]\n\n- All stats 0-10, reflecting current attitude with impartial honesty.\n- Initialize at first significant appearance. \n- Let current stats guide how characters treat the player.",
       "enabled": false,
       "forbid_overrides": false,
       "identifier": "fe1afd93-8e59-4902-b6ca-10ef32d49401",
@@ -1747,7 +1747,7 @@
       "system_prompt": false
     },
     {
-      "content": "[SYSTEM: Status Board]: For EACH character present in the scene (excluding <user>), output a separate status board using this exact format. One [LOTUS] block per character:\n\n[LOTUS|Character name|Health 0-100|Hunger 0-100|Energy 0-100|Hygiene 0-100|Arousal 0-100|Current mood|Current physical location/position|Current attire, and any equipment/weapons|A private 1st person thought in character voice][/LOTUS]\n\nExample output:\n[LOTUS|Sakura|85|60|70|90|10|Calm|Standing by door|Pink sundress, hat with ribbon|This is fine][/LOTUS]\n\n- Stats are bare integers 0-100. \n- No quotes around the thought.",
+      "content": "[SYSTEM: Status Board]: One [LOTUS] block per non-player character present. NEVER generate stats for {{user}}.\n\n[LOTUS|Non-player character name|Health 0-100|Hunger 0-100|Energy 0-100|Hygiene 0-100|Arousal 0-100|Current mood|Current physical location/position|Current attire, and any equipment/weapons|A private 1st person thought in character voice][/LOTUS]\n\nExample output:\n[LOTUS|Sakura|85|60|70|90|10|Calm|Standing by door|Pink sundress, hat with ribbon|This is fine][/LOTUS]\n\n- Stats are bare integers 0-100. \n- No quotes around the thought.",
       "enabled": false,
       "forbid_overrides": false,
       "identifier": "042279e6-820f-4e9d-aec1-a3e5b37f8453",
