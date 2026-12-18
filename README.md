@@ -44,6 +44,8 @@ https://github.com/mokimoko/SillyTavern-WhiteLotus
 
 For Chat Completion, install or update White Lotus, Plum Blossom and Chrysanthemum from the extension panel. Sampler presets work with any active preset.
 
+White Lotus and Chrysanthemum start at 50,000 tokens on a fresh install. Updates and repairs keep the context size and unlock setting of the preset being replaced. If that preset is active, the installer uses your current settings even if you haven’t saved them yet.
+
 ## Chrysanthemum with Chat Completion
 
 The panel header and floating button show the flower of the active preset. UI Bedazzler mirrors it on the side button. Renamed copies inherit the flower when the extension recognizes their preset family.

@@ -4,6 +4,10 @@ Earlier releases were not recorded here.
 
 ## Unreleased
 
+## 0.7.7 — 2026-12-17
+
+- White Lotus and Chrysanthemum updates and repairs keep your context size and context unlock setting. New installs still start at 50,000 tokens.
+
 ## 0.7.6 — 2026-12-17
 
 - Choose a TauriTavern Model Only entry under Sidecar Generation for separate tracker updates and Plum Blossom scene analysis.

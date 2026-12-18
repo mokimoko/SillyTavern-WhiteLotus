@@ -214,8 +214,31 @@ function updatePresetSelectOption(name, value, selectAfterInstall) {
     }
 }
 
+/** Keep context only when replacing the exact preset. Standalone imports and
+ *  renamed copies (including Verse presets) have their own settings. */
+function preserveContext(name, presetBody) {
+    const index = getPresetIndex(name);
+    const stored = index === null ? null : openai_settings[index];
+    if (!stored) return;
+
+    // An active preset can have slider changes that haven't been saved yet.
+    const active = presetNamesEqual(oai_settings.preset_settings_openai, name) ? oai_settings : null;
+    for (const source of [active, stored]) {
+        const size = Number(source?.openai_max_context);
+        if (!Number.isSafeInteger(size) || size <= 0) continue;
+
+        presetBody.openai_max_context = size;
+        const unlocked = source.max_context_unlocked ?? stored.max_context_unlocked;
+        if (typeof unlocked === 'boolean') presetBody.max_context_unlocked = unlocked;
+        return;
+    }
+}
+
 /** Persist the preset to disk via ST's own save endpoint, then wire it in. */
 export async function savePreset(name, presetBody, selectAfterInstall) {
+    ensurePresetState();
+    preserveContext(name, presetBody);
+
     if (event_types.OAI_PRESET_IMPORT_READY) {
         await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
     }
